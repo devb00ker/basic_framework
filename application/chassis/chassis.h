@@ -19,6 +19,8 @@ typedef struct
     float power_target_w, power_budget_w, referee_measured_w;
     uint32_t buffer_j;
     float body_vx_mps, body_vy_mps, body_wz_radps;
+    float muzzle_yaw_deg, command_body_vx, command_body_vy;
+    uint32_t muzzle_heading_valid;
 } Chassis_Debug_s;
 
 extern volatile Chassis_Debug_s chassis_debug;

@@ -23,7 +23,7 @@
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
-#define YAW_CHASSIS_ALIGN_ECD 1317  // 云台和底盘对齐指向相同方向时的电机编码器值,若对云台有机械改动需要修改
+#define YAW_CHASSIS_ALIGN_ECD 2005  // 2026-12-01: muzzle aligned to chassis front at big2022/small2454-2455, small zero2472.
 #define YAW_ECD_GREATER_THAN_4096 0 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
 #define PITCH_HORIZON_ECD 2145      // 2026-12-01 最新水平样本2144–2145，GM6020 ID6
 #define PITCH_MAX_ANGLE 30           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
@@ -145,9 +145,10 @@ typedef struct
     float vx; // 前进方向速度
     float vy; // 横移方向速度
     float wz; // 旋转速度
-    float offset_angle; // 底盘和归中位置的夹角
+    float offset_angle; // Actual muzzle yaw relative to chassis; big yaw plus small yaw, CCW positive.
     chassis_mode_e chassis_mode;
     int chassis_speed_buff;
+    uint8_t muzzle_heading_valid;
     // UI部分
     //  ...
 } Chassis_Ctrl_Cmd_s;
@@ -206,6 +207,11 @@ typedef struct
     attitude_t gimbal_imu_data;
     uint16_t yaw_motor_single_round_angle;
     uint16_t pitch_motor_single_round_angle;
+    uint16_t big_yaw_ecd;
+    uint16_t small_yaw_ecd;
+    float muzzle_yaw_relative_deg;
+    uint32_t yaw_feedback_tick_ms;
+    uint8_t muzzle_heading_valid;
 } Gimbal_Upload_Data_s;
 
 typedef struct

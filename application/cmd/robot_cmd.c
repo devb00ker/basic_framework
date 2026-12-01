@@ -14,10 +14,6 @@
 #include "chassis_tuning.h"
 #include "gimbal_tuning.h"
 
-// 私有宏,自动将编码器转换成角度值
-#define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
-#define PITCH_HORIZON_ANGLE (PITCH_HORIZON_ECD * ECD_ANGLE_COEF_DJI) // pitch水平时电机的角度,0-360
-
 #define chassis_remote_ratio 10.0
 #define chassis_power_buffer 2.0
 
@@ -64,24 +60,15 @@ void RobotCMDInit()
 }
 
 /**
- * @brief 根据gimbal app传回的当前电机角度计算和零位的误差
- *        单圈绝对角度的范围是0~360,说明文档中有图示
+ * @brief Use actual combined yaw heading; the input target is not the muzzle pose.
  */
 static void CalcOffsetAngle()
 {
-    // 别名angle提高可读性,不然太长了不好看,虽然基本不会动这个函数
-    static float angle;
-    angle = gimbal_fetch_data.yaw_motor_single_round_angle; // 从云台获取的当前yaw电机单圈角度
-
-    float offset_angle = angle - YAW_ALIGN_ANGLE; // 计算初步偏差
-#if YAW_ECD_GREATER_THAN_4096
-    if (angle > 180.0f + YAW_ALIGN_ANGLE)
-        offset_angle -= 360.0f;
-#else
-    if (angle < YAW_ALIGN_ANGLE - 180.0f)
-        offset_angle += 360.0f;
-#endif
-    chassis_cmd_send.offset_angle = offset_angle;
+    chassis_cmd_send.muzzle_heading_valid = ChassisHeadingFresh(gimbal_fetch_data.muzzle_heading_valid,
+        HAL_GetTick(), gimbal_fetch_data.yaw_feedback_tick_ms, CHASSIS_HEADING_TIMEOUT_MS) &&
+        isfinite(gimbal_fetch_data.muzzle_yaw_relative_deg);
+    chassis_cmd_send.offset_angle = chassis_cmd_send.muzzle_heading_valid ?
+        gimbal_fetch_data.muzzle_yaw_relative_deg : 0.0f;
 }
 
 /**

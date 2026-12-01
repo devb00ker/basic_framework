@@ -8,6 +8,7 @@
 #define CHASSIS_SPIN_SLEW                  39584.0f  /* 约0.8s到现有自旋目标 */
 #define CHASSIS_WHEEL_MAX_RPM               4500.0f  /* 调试初值，需实车确认 */
 #define CHASSIS_STICK_DEADBAND                10
+#define CHASSIS_HEADING_TIMEOUT_MS            50u
 #define CHASSIS_DEFAULT_POWER_W              40.0f
 #define CHASSIS_MAX_ACCEPTED_POWER_W         200.0f
 #define CHASSIS_SPIN_TRANSLATION_SHARE         0.70f

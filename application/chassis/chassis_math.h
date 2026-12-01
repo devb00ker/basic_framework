@@ -2,6 +2,32 @@
 #define CHASSIS_MATH_H
 
 #include <math.h>
+#include <stdint.h>
+
+/* Measured yaw axes both increase CCW. Their angles add even with offset pivots. */
+static inline float ChassisMuzzleHeadingDeg(uint16_t big_ecd, uint16_t small_ecd,
+                                          uint16_t big_align_ecd, uint16_t small_zero_ecd)
+{
+    int32_t counts = (int32_t)big_ecd - big_align_ecd + (int32_t)small_ecd - small_zero_ecd;
+    counts %= 8192;
+    if (counts >= 4096) counts -= 8192;
+    if (counts < -4096) counts += 8192;
+    return (float)counts * (360.0f / 8192.0f);
+}
+
+static inline int ChassisHeadingFresh(uint8_t valid, uint32_t now, uint32_t tick, uint32_t timeout)
+{
+    return valid && (uint32_t)(now - tick) <= timeout;
+}
+
+/* Preserve this car's tested axes/sign: forward stick is (0, negative y). */
+static inline void ChassisMuzzleToBody(float x, float y, float heading_deg, float *body_x, float *body_y)
+{
+    const float rad = heading_deg * 0.017453292519943295f;
+    const float c = cosf(rad), s = sinf(rad);
+    *body_x = x * c + y * s;
+    *body_y = -x * s + y * c;
+}
 
 static inline void ChassisLimitVector(float *x, float *y, float limit)
 {

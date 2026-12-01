@@ -25,6 +25,7 @@
 #include "chassis_math.h"
 #include "chassis_tuning.h"
 #include "power_limit_math.h"
+#include "bsp_log.h"
 
 /* 根据robot_def.h中的macro自动计算的参数 */
 #define HALF_WHEEL_BASE (WHEEL_BASE / 2.0f)     // 半轴距
@@ -56,6 +57,7 @@ static float ramp_vx, ramp_vy, ramp_wz;
 static uint32_t chassis_last_tick;
 static float power_budget_w = CHASSIS_DEFAULT_POWER_W;
 static float last_valid_limit_w = CHASSIS_DEFAULT_POWER_W;
+static uint32_t heading_log_tick;
 
 void ChassisInit()
 {
@@ -213,6 +215,7 @@ void ChassisTask()
     chassis_debug.dt_s = dt;
     chassis_debug.feedback_fault_mask = PowerControlFeedbackFaultMask();
     chassis_debug.command_invalid = !isfinite(chassis_cmd_recv.vx) || !isfinite(chassis_cmd_recv.vy) ||
+                                    !chassis_cmd_recv.muzzle_heading_valid ||
                                     !isfinite(chassis_cmd_recv.offset_angle) ||
                                     chassis_cmd_recv.chassis_mode < CHASSIS_ZERO_FORCE ||
                                     chassis_cmd_recv.chassis_mode > CHASSIS_FOLLOW_GIMBAL_YAW;
@@ -274,8 +277,19 @@ void ChassisTask()
     float offset = isfinite(chassis_cmd_recv.offset_angle) ? chassis_cmd_recv.offset_angle : 0.0f;
     cos_theta = arm_cos_f32(offset * DEGREE_2_RAD);
     sin_theta = arm_sin_f32(offset * DEGREE_2_RAD);
-    chassis_vx = ramp_vx * cos_theta + ramp_vy * sin_theta;
-    chassis_vy = -ramp_vx * sin_theta + ramp_vy * cos_theta;
+    ChassisMuzzleToBody(ramp_vx, ramp_vy, offset, &chassis_vx, &chassis_vy);
+    chassis_debug.muzzle_yaw_deg = offset;
+    chassis_debug.muzzle_heading_valid = chassis_cmd_recv.muzzle_heading_valid;
+    chassis_debug.command_body_vx = chassis_vx;
+    chassis_debug.command_body_vy = chassis_vy;
+    if ((uint32_t)(now - heading_log_tick) >= 1000u)
+    {
+        heading_log_tick = now;
+        LOGINFO("[muzzle-drive] mode=%d valid=%d heading_cdeg=%d input=%d/%d body=%d/%d wheel_fault=%u",
+            (int)chassis_cmd_recv.chassis_mode, (int)chassis_cmd_recv.muzzle_heading_valid,
+            (int)(offset * 100.0f), (int)chassis_debug.input_vx, (int)chassis_debug.input_vy,
+            (int)chassis_vx, (int)chassis_vy, (unsigned)chassis_debug.feedback_fault_mask);
+    }
 
     // 根据控制模式进行正运动学解算,计算底盘输出
     Calculate();

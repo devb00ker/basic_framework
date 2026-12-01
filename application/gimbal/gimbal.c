@@ -6,6 +6,7 @@
 #include "ins_task.h"
 #include "message_center.h"
 #include "robot_def.h"
+#include "chassis_math.h"
 
 typedef enum { PITCH_WAIT_FEEDBACK = 0, PITCH_HOMING, PITCH_ACTIVE, PITCH_HARD_RANGE_FAULT,
                PITCH_HOME_TIMEOUT_FAULT } PitchState;
@@ -315,7 +316,7 @@ void GimbalInit(void)
     soft_max = ((int32_t)SMALL_YAW_SOFT_CCW_ECD - (int32_t)SMALL_YAW_ZERO_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
     yaw_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     yaw_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
-    LOGINFO("[gimbal] dual-yaw-pitch-v2-release: CAN1 ID3, CAN2 ID2/ID6; home window 3 deg");
+    LOGINFO("[gimbal] muzzle-drive-v1: measured big+small yaw heading; CAN1 ID3, CAN2 ID2/ID6");
 }
 
 static void BeginYaw(void)
@@ -453,5 +454,12 @@ void GimbalTask(void)
     yaw_feedback.gimbal_imu_data = *yaw_imu;
     yaw_feedback.yaw_motor_single_round_angle = (uint16_t)big_yaw->measure.angle_single_round;
     yaw_feedback.pitch_motor_single_round_angle = (uint16_t)pitch_motor->measure.angle_single_round;
+    yaw_feedback.big_yaw_ecd = big_yaw->measure.ecd;
+    yaw_feedback.small_yaw_ecd = small_yaw->measure.ecd;
+    yaw_feedback.muzzle_yaw_relative_deg = ChassisMuzzleHeadingDeg(yaw_feedback.big_yaw_ecd,
+        yaw_feedback.small_yaw_ecd, YAW_CHASSIS_ALIGN_ECD, SMALL_YAW_ZERO_ECD);
+    yaw_feedback.yaw_feedback_tick_ms = now;
+    yaw_feedback.muzzle_heading_valid = online && yaw_state != YAW_FAULT &&
+        yaw_feedback.big_yaw_ecd < 8192u && yaw_feedback.small_yaw_ecd < 8192u;
     PubPushMessage(yaw_pub, &yaw_feedback);
 }
