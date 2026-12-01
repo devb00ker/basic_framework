@@ -95,7 +95,7 @@ static void RemoteControlSet()
     shoot_cmd_send.bullet_speed = SMALL_AMU_15;
     shoot_cmd_send.shoot_rate = 25;
     // 对调左右摇杆功能：右摇杆控制云台，左摇杆控制底盘（非美国手映射）。
-    gimbal_cmd_send.yaw -= 0.0007f * (float)rc_data[TEMP].rc.rocker_r_;
+    gimbal_cmd_send.yaw -= 0.005f * (float)rc_data[TEMP].rc.rocker_r_;
     gimbal_cmd_send.pitch -= 0.0005f * (float)rc_data[TEMP].rc.rocker_r1;
     int16_t stick_x = rc_data[TEMP].rc.rocker_l_;
     int16_t stick_y = rc_data[TEMP].rc.rocker_l1;
