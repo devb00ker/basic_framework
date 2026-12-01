@@ -160,7 +160,7 @@ static void LoaderSetBurstfireRef(float forward_ref)
 
 void ShootInit()
 {
-    // 左摩擦轮 预测id为对应id号在底层已处理 无需关心标识符等，现象正确，但待证实
+    // 左摩擦轮使用ID8，避开CAN2小yaw GM6020 ID2的反馈/控制槽。
     Motor_Init_Config_s friction_config = {
         .can_init_config = {
             .can_handle = &hcan2,
@@ -193,10 +193,10 @@ void ShootInit()
         },
         .motor_type = M3508
     };
-    friction_config.can_init_config.tx_id = 5,
-        friction_l = DJIMotorInit(&friction_config);
+    friction_config.can_init_config.tx_id = 8u;
+    friction_l = DJIMotorInit(&friction_config);
 
-    friction_config.can_init_config.tx_id = 6; // 右摩擦轮,改txid和方向就行
+    friction_config.can_init_config.tx_id = 5u; // 右摩擦轮
     friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     friction_r = DJIMotorInit(&friction_config);
 
@@ -204,7 +204,7 @@ void ShootInit()
     Motor_Init_Config_s loader_config = {
         .can_init_config = {
             .can_handle = &hcan2,
-            .tx_id = 7,
+            .tx_id = 4u,
         },
         .controller_param_init_config = {
             .angle_PID = {
