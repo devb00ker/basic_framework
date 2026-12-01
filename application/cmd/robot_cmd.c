@@ -12,6 +12,7 @@
 #include "bsp_log.h"
 #include "chassis_math.h"
 #include "chassis_tuning.h"
+#include "gimbal_tuning.h"
 
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (YAW_CHASSIS_ALIGN_ECD * ECD_ANGLE_COEF_DJI) // 对齐时的角度,0-360
@@ -95,8 +96,17 @@ static void RemoteControlSet()
     shoot_cmd_send.bullet_speed = SMALL_AMU_15;
     shoot_cmd_send.shoot_rate = 25;
     // 对调左右摇杆功能：右摇杆控制云台，左摇杆控制底盘（非美国手映射）。
-    gimbal_cmd_send.yaw -= 0.005f * (float)rc_data[TEMP].rc.rocker_r_;
-    gimbal_cmd_send.pitch -= 0.0005f * (float)rc_data[TEMP].rc.rocker_r1;
+    int16_t yaw_stick = rc_data[TEMP].rc.rocker_r_;
+    if (yaw_stick >= -CHASSIS_STICK_DEADBAND && yaw_stick <= CHASSIS_STICK_DEADBAND)
+        yaw_stick = 0;
+    gimbal_cmd_send.yaw -= ((float)yaw_stick / 660.0f) * GIMBAL_MANUAL_YAW_RATE_DPS * 0.005f;
+#if 0 // Pitch input disabled during coordinated yaw testing.
+    int16_t pitch_stick = rc_data[TEMP].rc.rocker_r1;
+    if (pitch_stick >= -CHASSIS_STICK_DEADBAND && pitch_stick <= CHASSIS_STICK_DEADBAND)
+        pitch_stick = 0;
+    // Restore the previous stick direction; encoder feedback polarity is unchanged.
+    gimbal_cmd_send.pitch -= ((float)pitch_stick / 660.0f) * GIMBAL_MANUAL_PITCH_RATE_DPS * 0.005f;
+#endif
     int16_t stick_x = rc_data[TEMP].rc.rocker_l_;
     int16_t stick_y = rc_data[TEMP].rc.rocker_l1;
     if (stick_x >= -CHASSIS_STICK_DEADBAND && stick_x <= CHASSIS_STICK_DEADBAND) stick_x = 0;
@@ -152,7 +162,7 @@ static void MouseKeyControlSet()
     chassis_cmd_send.vy = -(float)((rc_data[TEMP].key[KEY_PRESS].w - rc_data[TEMP].key[KEY_PRESS].s)*(25*chassis_remote_ratio * 660));
     ChassisLimitVector(&chassis_cmd_send.vx, &chassis_cmd_send.vy, 25.0f * chassis_remote_ratio * 660.0f);
     gimbal_cmd_send.yaw -= (float)rc_data[TEMP].mouse.x * 0.05f;
-    gimbal_cmd_send.pitch -= (float)rc_data[TEMP].mouse.y * 0.01f;
+    // gimbal_cmd_send.pitch -= (float)rc_data[TEMP].mouse.y * 0.01f; // Pitch disabled.
 
     // Q 使用按下次数切换小陀螺，而不是要求一直按住。
     if(rc_data[TEMP].key_count[KEY_PRESS][Key_Q] % 2U){
@@ -228,15 +238,8 @@ static void ControlTask()
         MouseKeyControlSet();
     }
 
-    // 软件限位
-    if (gimbal_cmd_send.pitch < PITCH_MIN_ANGLE)
-    {
-        gimbal_cmd_send.pitch = -30;
-    }
-    else if (gimbal_cmd_send.pitch > PITCH_MAX_ANGLE)
-    {
-        gimbal_cmd_send.pitch = 30;
-    }
+    // Cumulative pitch commands are not joint angles. The gimbal applies the
+    // actual encoder soft limits, consuming blocked input at either endpoint.
 }
 
 static void PublishMessageTask()

@@ -10,13 +10,17 @@
 #define SMALL_YAW_HARD_CW_DELTA_COUNTS 814
 #define SMALL_YAW_HARD_CCW_DELTA_COUNTS 503
 #define SMALL_YAW_HARD_LIMIT_TOLERANCE_COUNTS 20
-#define SMALL_YAW_HOME_TOLERANCE_DEG 0.6f // Enter zero +/- this angle to enable manual control immediately.
+#define SMALL_YAW_HOME_TOLERANCE_DEG 3.0f // Handover window, not a change to ECD zero or soft limits.
 
 #define PITCH_UP_SOFT_ECD 1743u
 #define PITCH_DOWN_SOFT_ECD 2270u
+#define PITCH_UP_HARD_ECD 1532u // Latest hard-stop samples 1531–1532: inner endpoint.
+#define PITCH_DOWN_HARD_ECD 2526u // Latest hard-stop samples 2526–2527: inner endpoint.
+#define PITCH_HARD_LIMIT_TOLERANCE_COUNTS 20
+#define PITCH_HOME_TOLERANCE_DEG 0.6f
 
 #define GIMBAL_MANUAL_YAW_RATE_DPS 90.0f
-#define GIMBAL_MANUAL_PITCH_RATE_DPS 8.0f
+#define GIMBAL_MANUAL_PITCH_RATE_DPS 20.0f
 #define GIMBAL_BIG_YAW_FOLLOW_RATE_DPS 3.0f
 
 #define GIMBAL_BIG_YAW_ANGLE_KP 3.5f
@@ -32,7 +36,8 @@
 
 #define GIMBAL_PITCH_ANGLE_KP 2.0f
 #define GIMBAL_PITCH_SPEED_KP 120.0f
-#define GIMBAL_PITCH_MAX_SPEED_DPS 6.0f
-#define GIMBAL_PITCH_CURRENT_LIMIT 4500.0f
+#define GIMBAL_PITCH_MAX_SPEED_DPS 40.0f
+#define GIMBAL_PITCH_HOME_MAX_SPEED_DPS 20.0f
+#define GIMBAL_PITCH_CURRENT_LIMIT 25000.0f
 
 #endif
