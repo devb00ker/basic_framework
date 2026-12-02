@@ -1,40 +1,43 @@
 # 烧饼｜哨兵电控工程
 
-基于湖南大学 RoboMaster 跃鹿战队 `basic_framework` 开发，使用 RoboMaster C 板控制全向底盘和哨兵云台。
+基于湖南大学 RoboMaster 跃鹿战队的 `basic_framework`，使用 RoboMaster C 板控制全向底盘和摄像头云台。发布分支为 `sentry`，本地调试分支为 `check`。
 
 ## 当前状态
 
-| 项目 | 当前记录 |
+| 项目 | 2026-12-02 版本 |
 | --- | --- |
-| 远程分支 | `sentry`，固件基线 `f6cc7d5` |
-| 本地调试 | `check`，含本轮 CAN2 电机 ID 映射调整 |
-| 云台 | 大 yaw 单轴遥控测试。大 yaw 为 CAN1 GM6020 ID 3。小 yaw 与 pitch 暂停控制 |
-| CAN2 电机 | 右摩擦轮 ID 5、左摩擦轮 ID 8、拨弹盘 ID 4 |
-| 验证 | 基线从空目录构建通过。映射调整后重新编译和链接通过。新固件的写入和实车表现待记录 |
+| 底盘 | 小陀螺采用自适应降速，自旋指令以原值的 **70% 起步、90% 封顶**。云台跟随余量不足时回落至最低 45%，航向反馈不可用时自旋目标清零 |
+| 云台 | **随动稳向已实现并通过实车测试**。底盘自旋时大 yaw 反向补偿，右杆回中时保持镜头朝向，右杆仍可调整朝向和俯仰 |
+| Shoot | **失能**。主循环不初始化或调度发射任务，遥控器和键鼠均无发射命令 |
+| 验证 | 固件构建、C 板烧录和读回校验通过。实车确认起步和持续自旋时画面均稳 |
 
-[GitHub 工程与分支](https://github.com/devb00ker/basic_framework/tree/sentry) · [固件基线提交](https://github.com/devb00ker/basic_framework/commit/f6cc7d5faa5904ba013682220d44ec2450119f59)
+[GitHub 工程与分支](https://github.com/devb00ker/basic_framework/tree/sentry)
 
 ## 操作速查
 
 | 输入 | 当前固件行为 |
 | --- | --- |
 | C 挡、暂停键或遥控离线 | 整车进入急停处理 |
-| N 挡 | 左摇杆控制底盘，右摇杆横向控制大 yaw |
-| S 挡 | WASD 控制底盘，鼠标横向控制大 yaw |
+| N 挡 | 左摇杆控制底盘，右摇杆控制镜头朝向和俯仰 |
+| S 挡 | WASD 控制底盘，鼠标控制镜头朝向和俯仰 |
 | 拨轮或 Q | N 挡拨轮偏离中位超过阈值时启用小陀螺，S 挡按 Q 切换 |
 
-遥控串口接 C 板丝印 `UART2`，固件使用 `USART1`（`huart1`，921600 baud）。大 yaw 在控制模式有效且收到电机反馈时，从当前位置接管。急停或大 yaw 反馈掉线时停止该轴输出。
+遥控串口接 C 板丝印 `UART2`，固件使用 `USART1`（`huart1`，921600 baud）。底盘平移以前进杆对应镜头实际水平朝向，方向随大小 yaw 的合成角更新。
+
+## 实车验证
+
+70% 起步、90% 封顶的配置下，板载采样记录到的最高自旋指令为 **73.2%**，补偿余量不足时回落至 **45%**。最长的固定航向片段持续约 **9.04 秒、4.39 圈**，估算底盘平均转速约 **175°/秒**。该片段的板载航向误差绝对值 95 分位为 **8.38°**，采样最大值为 **11.54°**。
 
 ## 构建与版本
 
-用 CLion 打开 `D:/1CLiongithub/basic_framework`，选择 Arm GNU Toolchain、CMake Debug 和 Ninja，构建 `basic_framework.elf`。构建目录会生成 ELF、HEX 和 BIN。终端装有同一套工具链时，可在仓库根目录运行以下命令。
+在 CLion 中选择 Arm GNU Toolchain、CMake Debug 和 Ninja，构建 `basic_framework.elf`。构建目录会生成 ELF、HEX 和 BIN。终端装有同一套工具链时，可在仓库根目录运行以下命令。
 
 ```sh
 cmake -S . -B cmake-build-debug -G Ninja
 cmake --build cmake-build-debug --target basic_framework.elf
 ```
 
-CLion 使用仓库的 `openocd_dap.cfg`，通过 CMSIS-DAP 与 SWD 连接 C 板。首次切到哨兵分支时，先在 Git 中执行 Fetch，再从 `origin/sentry` 检出同名本地分支。实车验证时记录分支、提交号、构建产物和测试工况。
+CLion 使用仓库的 `openocd_dap.cfg`，通过 CMSIS-DAP 与 SWD 连接 C 板。首次切到哨兵分支时，先在 Git 中执行 Fetch，再从 `origin/sentry` 检出同名本地分支。
 
 ## Obsidian 导航
 

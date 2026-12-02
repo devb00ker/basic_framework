@@ -3,6 +3,39 @@
 
 #include <math.h>
 #include <stdint.h>
+#include "chassis_tuning.h"
+
+typedef struct
+{
+    float scale;
+    float filtered_load;
+} CameraSpinGovernor;
+
+/* A negative load marks unavailable or stale yaw feedback. */
+static inline float CameraSpinUpdate(CameraSpinGovernor *spin, float yaw_load, float dt)
+{
+    if (!isfinite(yaw_load) || yaw_load < 0.0f)
+    {
+        *spin = (CameraSpinGovernor){0};
+        return 0.0f;
+    }
+
+    if (spin->scale == 0.0f)
+    {
+        spin->scale = CHASSIS_CAMERA_SPIN_START_SCALE;
+        spin->filtered_load = fminf(yaw_load, 3.0f);
+    }
+
+    const float blend = dt / (CHASSIS_CAMERA_SPIN_LOAD_FILTER_S + dt);
+    spin->filtered_load += blend * (fminf(yaw_load, 3.0f) - spin->filtered_load);
+    if (spin->filtered_load > 1.03f)
+        spin->scale = fmaxf(CHASSIS_CAMERA_SPIN_MIN_SCALE,
+                            spin->scale - CHASSIS_CAMERA_SPIN_DECEL_PER_S * dt);
+    else if (spin->filtered_load < 0.98f)
+        spin->scale = fminf(CHASSIS_CAMERA_SPIN_MAX_SCALE,
+                            spin->scale + CHASSIS_CAMERA_SPIN_ACCEL_PER_S * dt);
+    return spin->scale;
+}
 
 /* Measured yaw axes both increase CCW. Their angles add even with offset pivots. */
 static inline float ChassisMuzzleHeadingDeg(uint16_t big_ecd, uint16_t small_ecd,

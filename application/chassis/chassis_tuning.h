@@ -6,6 +6,12 @@
 #define CHASSIS_INPUT_ACCEL               220000.0f  /* 约0.6s到手柄满杆 */
 #define CHASSIS_INPUT_DECEL               440000.0f
 #define CHASSIS_SPIN_SLEW                  39584.0f  /* 约0.8s到现有自旋目标 */
+#define CHASSIS_CAMERA_SPIN_MAX_SCALE         0.90f
+#define CHASSIS_CAMERA_SPIN_START_SCALE       0.70f
+#define CHASSIS_CAMERA_SPIN_MIN_SCALE         0.45f
+#define CHASSIS_CAMERA_SPIN_ACCEL_PER_S       0.03f
+#define CHASSIS_CAMERA_SPIN_DECEL_PER_S       0.30f
+#define CHASSIS_CAMERA_SPIN_LOAD_FILTER_S     0.25f
 #define CHASSIS_WHEEL_MAX_RPM               4500.0f  /* 调试初值，需实车确认 */
 #define CHASSIS_STICK_DEADBAND                10
 #define CHASSIS_HEADING_TIMEOUT_MS            50u

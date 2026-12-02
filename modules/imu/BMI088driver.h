@@ -128,6 +128,7 @@ extern uint8_t bmi088_gyro_init(void);
  * 
  * @param bmi088 传入BMI088实例(结构体)
  */
-extern void BMI088_Read(IMU_Data_t *bmi088);
+/* Returns nonzero when the gyro chip ID is valid. */
+extern uint8_t BMI088_Read(IMU_Data_t *bmi088);
 
 #endif

@@ -91,6 +91,9 @@ attitude_t *INS_Init(void);
  */
 void INS_Task(void);
 
+/* Reads a coherent, recent continuous yaw estimate in degrees. */
+uint8_t INS_ReadYaw(float *yaw_deg, uint32_t max_age_ms);
+
 /**
  * @brief 四元数更新函数,即实现dq/dt=0.5Ωq
  *

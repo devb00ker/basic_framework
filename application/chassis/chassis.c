@@ -54,6 +54,7 @@ static float sin_theta, cos_theta;
 static float vx, vy, wz;//正向解算 出的底盘姿态
 volatile Chassis_Debug_s chassis_debug;
 static float ramp_vx, ramp_vy, ramp_wz;
+static CameraSpinGovernor camera_spin_governor;
 static uint32_t chassis_last_tick;
 static float power_budget_w = CHASSIS_DEFAULT_POWER_W;
 static float last_valid_limit_w = CHASSIS_DEFAULT_POWER_W;
@@ -241,6 +242,9 @@ void ChassisTask()
         DJIMotorEnable(motor_rb);
     }
 
+    if (chassis_cmd_recv.chassis_mode != CHASSIS_ROTATE)
+        camera_spin_governor = (CameraSpinGovernor){0};
+
     // 根据控制模式设定旋转速度
     switch (chassis_cmd_recv.chassis_mode)
     {
@@ -249,8 +253,9 @@ void ChassisTask()
         // 保持旧版实际行为：枪口方向平移，不新增自动追云台旋转。
         chassis_cmd_recv.wz = 0.0f;
         break;
-    case CHASSIS_ROTATE: // 自旋,同时保持全向机动;当前wz维持定值,后续增加不规则的变速策略
-        chassis_cmd_recv.wz = CHASSIS_ROTATE_WZ;
+    case CHASSIS_ROTATE:
+        chassis_cmd_recv.wz = CHASSIS_ROTATE_WZ *
+            CameraSpinUpdate(&camera_spin_governor, chassis_cmd_recv.camera_yaw_load, dt);
         break;
     default:
         chassis_cmd_recv.wz = 0.0f;
@@ -266,6 +271,8 @@ void ChassisTask()
     float spin_delta = chassis_cmd_recv.wz - ramp_wz;
     ramp_wz += fminf(fmaxf(spin_delta, -spin_step), spin_step);
     chassis_cmd_recv.wz = ramp_wz;
+    chassis_feedback_data.spin_in_progress = ramp_wz != 0.0f ||
+        (chassis_feedback_data.spin_in_progress && fabsf(wz) > 0.05f);
     chassis_debug.ramp_vx = ramp_vx;
     chassis_debug.ramp_vy = ramp_vy;
     chassis_debug.ramp_wz = ramp_wz;

@@ -32,11 +32,6 @@ static Subscriber_t* gimbal_feed_sub; // 云台反馈信息订阅者
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_send; // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
 
-static Publisher_t* shoot_cmd_pub; // 发射控制消息发布者
-static Subscriber_t* shoot_feed_sub; // 发射反馈信息订阅者
-static Shoot_Ctrl_Cmd_s shoot_cmd_send; // 传递给发射的控制信息
-static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
-
 static Robot_Status_e robot_state; // 机器人整体工作状态
 
 void RobotCMDInit()
@@ -46,8 +41,6 @@ void RobotCMDInit()
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
-    shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
-    shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
 
     chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
     chassis_feed_sub = SubRegister("chassis_feed", sizeof(Chassis_Upload_Data_s));
@@ -69,6 +62,8 @@ static void CalcOffsetAngle()
         isfinite(gimbal_fetch_data.muzzle_yaw_relative_deg);
     chassis_cmd_send.offset_angle = chassis_cmd_send.muzzle_heading_valid ?
         gimbal_fetch_data.muzzle_yaw_relative_deg : 0.0f;
+    chassis_cmd_send.camera_yaw_load = chassis_cmd_send.muzzle_heading_valid ?
+        gimbal_fetch_data.camera_yaw_load : -1.0f;
 }
 
 /**
@@ -80,8 +75,6 @@ static void RemoteControlSet()
     chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
 
-    shoot_cmd_send.bullet_speed = SMALL_AMU_15;
-    shoot_cmd_send.shoot_rate = 25;
     // 对调左右摇杆功能：右摇杆控制云台，左摇杆控制底盘（非美国手映射）。
     int16_t yaw_stick = rc_data[TEMP].rc.rocker_r_;
     if (yaw_stick >= -CHASSIS_STICK_DEADBAND && yaw_stick <= CHASSIS_STICK_DEADBAND)
@@ -102,20 +95,6 @@ static void RemoteControlSet()
 
     /* 当前版本禁用自瞄，云台始终由右摇杆手动控制。 */
 
-    /* Safe hold-to-run mapping: custom-left enables friction; trigger feeds only while held. */
-    if (rc_data[TEMP].rc.custom_button_left)
-    {
-        shoot_cmd_send.friction_mode = FRICTION_ON;
-        shoot_cmd_send.shoot_mode = SHOOT_ON;
-        shoot_cmd_send.load_mode = rc_data[TEMP].rc.trigger_button ? LOAD_BURSTFIRE : LOAD_STOP;
-    }
-    else
-    {
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
-        shoot_cmd_send.shoot_mode = SHOOT_OFF;
-        shoot_cmd_send.load_mode = LOAD_STOP;
-    }
-
     if (rc_data[TEMP].rc.dial > 400 || rc_data[TEMP].rc.dial < -400)
     {
         chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
@@ -134,11 +113,6 @@ static void MouseKeyControlSet()
 {
     chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    // 键鼠模式进入时默认关闭发射机构；只有 F 开启摩擦轮后才使能发射电机。
-    shoot_cmd_send.shoot_mode= SHOOT_OFF;
-    shoot_cmd_send.bullet_speed=SMALL_AMU_15;//default in switch start
-    shoot_cmd_send.shoot_rate=100;//若为0拨弹盘设置为0
-    //根据实际调整上两参数，调试用
 
     // 底盘和云台控制可能需要添加系数
     /************************* chassis&gimbal ************************/
@@ -157,25 +131,6 @@ static void MouseKeyControlSet()
         chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     }
     /* 当前版本禁用自瞄，鼠标右键不再接管云台。 */
-    /************************* 摩擦轮 ************************/
-    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_F] % 2)
-    {
-    // F键开关摩擦轮
-    case 0:
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
-        break;
-    default:
-        shoot_cmd_send.friction_mode = FRICTION_ON;
-        break;
-    }
-    // 摩擦轮关闭时同时关闭发射机构，避免进入 S 挡后电机被无条件使能。
-    shoot_cmd_send.shoot_mode = (shoot_cmd_send.friction_mode == FRICTION_ON) ? SHOOT_ON : SHOOT_OFF;
-    /************************* load(constrain: friction on) ************************/
-    /* 禁用自瞄和 LOAD_1_BULLET：摩擦轮开启后，鼠标左键只执行手动连发。 */
-    if (shoot_cmd_send.friction_mode == FRICTION_ON && rc_data[TEMP].mouse.press_l != 0U)
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-    else
-        shoot_cmd_send.load_mode = LOAD_STOP;
     /**************************超级电容 shift 加速*************************/
     if (rc_data[TEMP].key[KEY_PRESS].shift)
     {
@@ -190,22 +145,22 @@ static void MouseKeyControlSet()
  */
 static void EmergencyHandler()
 {
+    const uint8_t was_stopped = robot_state == ROBOT_STOP;
     // 遥控器离线或者右侧开关状态[上]
     if (!RemoteControlIsOnline() || switch_is_up(rc_data[TEMP].rc.switch_right) || robot_state == ROBOT_STOP)
     {
         robot_state = ROBOT_STOP;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
-        shoot_cmd_send.shoot_mode = SHOOT_OFF;
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
-        shoot_cmd_send.load_mode = LOAD_STOP;
-        LOGERROR("[CMD] emergency stop!");
+        if (!was_stopped)
+            LOGERROR("[CMD] emergency stop!");
     }
     // 遥控器在线且右侧开关状态不为[上]
     if (RemoteControlIsOnline() && !switch_is_up(rc_data[TEMP].rc.switch_right))
     {
         robot_state = ROBOT_READY;
-        LOGINFO("[CMD] reinstate, robot ready");
+        if (was_stopped)
+            LOGINFO("[CMD] reinstate, robot ready");
     }
 }
 
@@ -244,7 +199,6 @@ static void PublishMessageTask()
     VisionSetAttribute(gimbal_cmd_send.yaw, -gimbal_cmd_send.pitch, 0.0f, 1.0f);
 
     PubPushMessage(chassis_cmd_pub, (void*)&chassis_cmd_send);
-    PubPushMessage(shoot_cmd_pub, (void*)&shoot_cmd_send);
     PubPushMessage(gimbal_cmd_pub, (void*)&gimbal_cmd_send);
 }
 
@@ -252,7 +206,6 @@ static void PublishMessageTask()
 void RobotCMDTask()
 {
     SubGetMessage(chassis_feed_sub, (void*)&chassis_fetch_data);
-    SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
     SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
@@ -261,6 +214,9 @@ void RobotCMDTask()
     ControlTask();
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
+    gimbal_cmd_send.stabilize_camera_yaw =
+        chassis_cmd_send.chassis_mode != CHASSIS_ZERO_FORCE &&
+        (chassis_cmd_send.chassis_mode == CHASSIS_ROTATE || chassis_fetch_data.spin_in_progress);
 
     PublishMessageTask();
 }

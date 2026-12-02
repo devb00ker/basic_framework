@@ -30,6 +30,8 @@ const float zb[3] = {0, 0, 1};
 
 // 用于获取两次采样之间的时间间隔
 static uint32_t INS_DWT_Count = 0;
+static uint32_t yaw_sample_tick;
+static uint8_t yaw_sample_valid;
 static float dt = 0, t = 0;
 static float RefTemp = 40; // 恒温设定温度
 
@@ -127,7 +129,12 @@ void INS_Task(void)
     // ins update
     if ((count % 1) == 0)
     {
-        BMI088_Read(&BMI088);
+        if (!BMI088_Read(&BMI088))
+        {
+            yaw_sample_valid = 0u;
+            IMUPWMSet(0);
+            return;
+        }
 
         INS.Accel[X] = BMI088.Accel[X];
         INS.Accel[Y] = BMI088.Accel[Y];
@@ -166,6 +173,8 @@ void INS_Task(void)
         INS.Pitch = QEKF_INS.Pitch;
         INS.Roll = QEKF_INS.Roll;
         INS.YawTotalAngle = QEKF_INS.YawTotalAngle;
+        yaw_sample_tick = HAL_GetTick();
+        yaw_sample_valid = isfinite(INS.YawTotalAngle);
 
         // VisionSetAltitude(INS.Yaw, INS.Pitch, INS.Roll);
     }
@@ -181,6 +190,16 @@ void INS_Task(void)
     {
         // 1Hz 可以加入monitor函数,检查IMU是否正常运行/离线
     }
+}
+
+uint8_t INS_ReadYaw(float *yaw_deg, uint32_t max_age_ms)
+{
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    const uint8_t fresh = yaw_sample_valid && (uint32_t)(HAL_GetTick() - yaw_sample_tick) <= max_age_ms;
+    *yaw_deg = INS.YawTotalAngle;
+    __set_PRIMASK(primask);
+    return fresh;
 }
 
 /**

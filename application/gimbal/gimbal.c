@@ -1,5 +1,6 @@
 #include "gimbal.h"
 #include "bsp_log.h"
+#include "camera_yaw_hold.h"
 #include "daemon.h"
 #include "dji_motor.h"
 #include "gimbal_tuning.h"
@@ -258,6 +259,7 @@ static float soft_min, soft_max;
 static uint32_t yaw_tick, yaw_log_tick;
 static uint8_t yaw_manual_moving;
 static float yaw_input_idle_s, yaw_brake_remaining_s;
+static CameraYawHold camera_yaw_hold;
 
 static float YawClamp(float x, float lo, float hi)
 {
@@ -281,10 +283,12 @@ static void StopYaw(void)
 {
     DJIMotorStop(big_yaw);
     DJIMotorStop(small_yaw);
+    camera_yaw_hold = (CameraYawHold){0};
 }
 
 static DJIMotorInstance *InitYaw(CAN_HandleTypeDef *bus, uint8_t id,
-                                float angle_kp, float speed_kp, float speed_limit, float output_limit)
+                                float angle_kp, float speed_kp, float speed_limit, float output_limit,
+                                float *speed_feedforward)
 {
     Motor_Init_Config_s c = {0};
     c.can_init_config.can_handle = bus;
@@ -299,6 +303,11 @@ static DJIMotorInstance *InitYaw(CAN_HandleTypeDef *bus, uint8_t id,
     c.controller_setting_init_config.speed_feedback_source = MOTOR_FEED;
     c.controller_setting_init_config.outer_loop_type = ANGLE_LOOP;
     c.controller_setting_init_config.close_loop_type = ANGLE_LOOP | SPEED_LOOP;
+    if (speed_feedforward)
+    {
+        c.controller_setting_init_config.feedforward_flag = SPEED_FEEDFORWARD;
+        c.controller_param_init_config.speed_feedforward_ptr = speed_feedforward;
+    }
     DJIMotorInstance *m = DJIMotorInit(&c);
     DJIMotorStop(m);
     return m;
@@ -308,9 +317,10 @@ void GimbalInit(void)
 {
     yaw_imu = INS_Init();
     big_yaw = InitYaw(&hcan1, 3u, GIMBAL_BIG_YAW_ANGLE_KP, GIMBAL_BIG_YAW_SPEED_KP,
-                      GIMBAL_BIG_YAW_MAX_SPEED_DPS, GIMBAL_BIG_YAW_CURRENT_LIMIT);
+                      GIMBAL_BIG_YAW_MAX_SPEED_DPS, GIMBAL_BIG_YAW_CURRENT_LIMIT,
+                      &camera_yaw_hold.speed_feedforward_dps);
     small_yaw = InitYaw(&hcan2, 2u, GIMBAL_SMALL_YAW_ANGLE_KP, GIMBAL_SMALL_YAW_SPEED_KP,
-                        GIMBAL_SMALL_YAW_MAX_SPEED_DPS, GIMBAL_SMALL_YAW_CURRENT_LIMIT);
+                        GIMBAL_SMALL_YAW_MAX_SPEED_DPS, GIMBAL_SMALL_YAW_CURRENT_LIMIT, NULL);
     InitPitchAxis();
     soft_min = ((int32_t)SMALL_YAW_SOFT_CW_ECD - (int32_t)SMALL_YAW_ZERO_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
     soft_max = ((int32_t)SMALL_YAW_SOFT_CCW_ECD - (int32_t)SMALL_YAW_ZERO_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
@@ -336,7 +346,7 @@ static void BeginYaw(void)
     DJIMotorSetRef(small_yaw, small_zero_total + (yaw_homed ? small_target : 0.0f));
 }
 
-static void CoordinateYaw(float dt)
+static void CoordinateYaw(float dt, float elapsed_s)
 {
     const float big_position = big_yaw->measure.total_angle;
     const float actual_total = big_position + small_position;
@@ -344,13 +354,26 @@ static void CoordinateYaw(float dt)
                                      -GIMBAL_MANUAL_YAW_RATE_DPS * dt,
                                       GIMBAL_MANUAL_YAW_RATE_DPS * dt);
     last_yaw_input = yaw_cmd.yaw;
+    float camera_heading = 0.0f;
+    const uint8_t stabilize = yaw_cmd.stabilize_camera_yaw &&
+                              INS_ReadYaw(&camera_heading, CAMERA_YAW_IMU_TIMEOUT_MS);
+    const float compensation = CameraYawHoldStep(&camera_yaw_hold, stabilize, camera_heading,
+                                                  actual_total, input_step, elapsed_s);
+    if (camera_yaw_hold.tracking)
+    {
+        total_target = camera_yaw_hold.relative_target_deg;
+        big_target += compensation;
+    }
+    big_yaw->motor_controller.angle_PID.MaxOut =
+        GIMBAL_BIG_YAW_MAX_SPEED_DPS - fabsf(camera_yaw_hold.speed_feedforward_dps);
     yaw_brake_remaining_s = fmaxf(0.0f, yaw_brake_remaining_s - dt);
     if (fabsf(input_step) > 0.0001f)
     {
         yaw_manual_moving = 1u;
         yaw_input_idle_s = yaw_brake_remaining_s = 0.0f;
-        total_target = YawClamp(total_target, actual_total - GIMBAL_YAW_TARGET_LEAD_DEG,
-                                             actual_total + GIMBAL_YAW_TARGET_LEAD_DEG);
+        if (!camera_yaw_hold.tracking)
+            total_target = YawClamp(total_target, actual_total - GIMBAL_YAW_TARGET_LEAD_DEG,
+                                                 actual_total + GIMBAL_YAW_TARGET_LEAD_DEG);
     }
     else if (yaw_manual_moving)
     {
@@ -361,6 +384,11 @@ static void CoordinateYaw(float dt)
             // Position loops now request braking at the actual release pose.
             total_target = actual_total;
             big_target = big_position;
+            if (camera_yaw_hold.tracking)
+            {
+                camera_yaw_hold.heading_target_deg = camera_heading;
+                camera_yaw_hold.heading_error_deg = 0.0f;
+            }
             yaw_manual_moving = 0u;
             yaw_brake_remaining_s = GIMBAL_YAW_BRAKE_TIME_S;
             LOGINFO("[dual-yaw] stick released; hold_total_cdeg=%d big_speed_cdps=%d small_speed_cdps=%d",
@@ -370,7 +398,8 @@ static void CoordinateYaw(float dt)
     }
     // Do not accumulate unreachable pointing commands beyond the small joint's
     // available travel while the big axis is still catching up.
-    total_target = YawClamp(total_target + input_step,
+    const float joint_input_step = camera_yaw_hold.tracking ? 0.0f : input_step;
+    total_target = YawClamp(total_target + joint_input_step,
                             big_yaw->measure.total_angle + soft_min,
                             big_yaw->measure.total_angle + soft_max);
     const float desired_big = total_target; // Small yaw should return to zero.
@@ -378,7 +407,8 @@ static void CoordinateYaw(float dt)
     const float boundary = small_position >= 0.0f ? soft_max : -soft_min;
     // Increase takeover smoothly as the measured small joint approaches a limit.
     const float takeover = YawClamp(small_abs / boundary, 0.0f, 1.0f);
-    const float rate = yaw_manual_moving ? GIMBAL_BIG_YAW_FOLLOW_RATE_DPS + takeover *
+    const float rate = camera_yaw_hold.tracking ? GIMBAL_BIG_YAW_MAX_SPEED_DPS :
+        yaw_manual_moving ? GIMBAL_BIG_YAW_FOLLOW_RATE_DPS + takeover *
         fmaxf(0.0f, GIMBAL_MANUAL_YAW_RATE_DPS - GIMBAL_BIG_YAW_FOLLOW_RATE_DPS) :
         (yaw_brake_remaining_s > 0.0f ? 0.0f : GIMBAL_YAW_RECENTER_RATE_DPS);
     const float big_step = fminf(rate, GIMBAL_BIG_YAW_MAX_SPEED_DPS) * dt;
@@ -394,7 +424,8 @@ static void CoordinateYaw(float dt)
 void GimbalTask(void)
 {
     const uint32_t now = HAL_GetTick();
-    const float dt = YawClamp(yaw_tick ? (now - yaw_tick) * 0.001f : 0.005f, 0.001f, 0.02f);
+    const float elapsed_s = yaw_tick ? (uint32_t)(now - yaw_tick) * 0.001f : 0.005f;
+    const float dt = YawClamp(elapsed_s, 0.001f, 0.02f);
     yaw_tick = now;
     SubGetMessage(yaw_sub, &yaw_cmd);
     const int32_t delta = SmallDelta();
@@ -433,7 +464,7 @@ void GimbalTask(void)
                 LOGINFO("[dual-yaw] small yaw homed; coordinated control enabled");
             }
         }
-        else CoordinateYaw(dt);
+        else CoordinateYaw(dt, elapsed_s);
         DJIMotorEnable(big_yaw);
         DJIMotorEnable(small_yaw);
     }
@@ -450,6 +481,12 @@ void GimbalTask(void)
                 (int)((total_target - big_yaw->measure.total_angle - small_position) * 100.0f),
                 (int)(big_yaw->measure.speed_aps * 100.0f), (int)(small_yaw->measure.speed_aps * 100.0f),
                 (int)yaw_manual_moving);
+        if (yaw_cmd.stabilize_camera_yaw)
+            LOGINFO("[camera-yaw] tracking=%d ff_cdps=%d heading_cdeg=%d target_cdeg=%d error_cdeg=%d",
+                    (int)camera_yaw_hold.tracking, (int)(camera_yaw_hold.speed_feedforward_dps * 100.0f),
+                    (int)(yaw_imu->YawTotalAngle * 100.0f),
+                    (int)(camera_yaw_hold.heading_target_deg * 100.0f),
+                    (int)(camera_yaw_hold.heading_error_deg * 100.0f));
     }
     yaw_feedback.gimbal_imu_data = *yaw_imu;
     yaw_feedback.yaw_motor_single_round_angle = (uint16_t)big_yaw->measure.angle_single_round;
@@ -461,5 +498,6 @@ void GimbalTask(void)
     yaw_feedback.yaw_feedback_tick_ms = now;
     yaw_feedback.muzzle_heading_valid = online && yaw_state != YAW_FAULT &&
         yaw_feedback.big_yaw_ecd < 8192u && yaw_feedback.small_yaw_ecd < 8192u;
+    yaw_feedback.camera_yaw_load = CameraYawSpinLoad(&camera_yaw_hold, small_position, soft_min, soft_max);
     PubPushMessage(yaw_pub, &yaw_feedback);
 }

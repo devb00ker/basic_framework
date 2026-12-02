@@ -149,6 +149,7 @@ typedef struct
     chassis_mode_e chassis_mode;
     int chassis_speed_buff;
     uint8_t muzzle_heading_valid;
+    float camera_yaw_load;
     // UI部分
     //  ...
 } Chassis_Ctrl_Cmd_s;
@@ -159,9 +160,8 @@ typedef struct
     // 云台角度控制
     float yaw;
     float pitch;
-    float chassis_rotate_wz;
-
     gimbal_mode_e gimbal_mode;
+    uint8_t stabilize_camera_yaw;
 } Gimbal_Ctrl_Cmd_s;
 
 // cmd发布的发射控制数据,由shoot订阅
@@ -199,6 +199,7 @@ typedef struct
     float current_enemy_base_hp; //敌方基地血量
     float current_enemy_sentry_hp; //敌方哨兵血量
     float current_shield_hp; //己方虚拟护盾百分比
+    uint8_t spin_in_progress;
 } Chassis_Upload_Data_s;
 
 
@@ -212,6 +213,7 @@ typedef struct
     float muzzle_yaw_relative_deg;
     uint32_t yaw_feedback_tick_ms;
     uint8_t muzzle_heading_valid;
+    float camera_yaw_load;
 } Gimbal_Upload_Data_s;
 
 typedef struct
