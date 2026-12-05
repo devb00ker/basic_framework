@@ -9,12 +9,15 @@ typedef struct
 {
     float scale;
     float filtered_load;
+    float overload_s;
+    float recovery_s;
+    uint8_t reducing;
 } CameraSpinGovernor;
 
 /* A negative load marks unavailable or stale yaw feedback. */
 static inline float CameraSpinUpdate(CameraSpinGovernor *spin, float yaw_load, float dt)
 {
-    if (!isfinite(yaw_load) || yaw_load < 0.0f)
+    if (!isfinite(yaw_load) || yaw_load < 0.0f || !isfinite(dt) || !(dt > 0.0f && dt <= 0.020f))
     {
         *spin = (CameraSpinGovernor){0};
         return 0.0f;
@@ -28,13 +31,42 @@ static inline float CameraSpinUpdate(CameraSpinGovernor *spin, float yaw_load, f
 
     const float blend = dt / (CHASSIS_CAMERA_SPIN_LOAD_FILTER_S + dt);
     spin->filtered_load += blend * (fminf(yaw_load, 3.0f) - spin->filtered_load);
+    spin->reducing = 0u;
     if (spin->filtered_load > 1.03f)
+    {
+        spin->overload_s = fminf(CHASSIS_CAMERA_SPIN_OVERLOAD_S, spin->overload_s + dt);
+        spin->recovery_s = 0.0f;
+    }
+    else
+    {
+        spin->overload_s = 0.0f;
+        if (spin->filtered_load < CHASSIS_CAMERA_SPIN_RECOVERY_LOAD)
+            spin->recovery_s = fminf(CHASSIS_CAMERA_SPIN_RECOVERY_S, spin->recovery_s + dt);
+        else
+            spin->recovery_s = 0.0f;
+    }
+    // Short startup/steering transients do not lower the nominal spin target.
+    // Large instantaneous errors still trigger reduction without the dwell.
+    if (yaw_load >= CHASSIS_CAMERA_SPIN_SEVERE_LOAD ||
+        spin->overload_s >= CHASSIS_CAMERA_SPIN_OVERLOAD_S)
+    {
+        spin->reducing = 1u;
+        spin->recovery_s = 0.0f;
         spin->scale = fmaxf(CHASSIS_CAMERA_SPIN_MIN_SCALE,
                             spin->scale - CHASSIS_CAMERA_SPIN_DECEL_PER_S * dt);
-    else if (spin->filtered_load < 0.98f)
+    }
+    else if (spin->recovery_s >= CHASSIS_CAMERA_SPIN_RECOVERY_S)
         spin->scale = fminf(CHASSIS_CAMERA_SPIN_MAX_SCALE,
                             spin->scale + CHASSIS_CAMERA_SPIN_ACCEL_PER_S * dt);
     return spin->scale;
+}
+
+static inline float ChassisSpinSlew(float current, float target, int spin_enabled, float dt)
+{
+    const float rate = spin_enabled && fabsf(target) > fabsf(current) ?
+        fminf(CHASSIS_SPIN_SLEW, CHASSIS_CAMERA_SPIN_ACCEL_SLEW) : CHASSIS_SPIN_SLEW;
+    const float step = rate * dt;
+    return current + fmaxf(-step, fminf(step, target - current));
 }
 
 /* Measured yaw axes both increase CCW. Their angles add even with offset pivots. */

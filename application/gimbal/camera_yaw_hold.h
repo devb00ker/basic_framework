@@ -16,6 +16,34 @@ typedef struct
     uint8_t tracking;
 } CameraYawHold;
 
+static inline float CameraYawBigFeedforward(float counter_spin_rate, float desired_world_rate,
+                                           float small_yaw_deg)
+{
+    const float recenter = fmaxf(-CAMERA_BIG_YAW_RECENTER_MAX_DPS,
+        fminf(CAMERA_BIG_YAW_RECENTER_MAX_DPS, CAMERA_BIG_YAW_RECENTER_KP * small_yaw_deg));
+    const float budget = GIMBAL_BIG_YAW_MAX_SPEED_DPS - CAMERA_YAW_CORRECTION_RESERVE_DPS;
+    // Moving big yaw in the small joint's direction unloads that joint; its
+    // encoder angle loop and residual velocity feedforward keep the world aim.
+    return fmaxf(-budget, fminf(budget, counter_spin_rate + desired_world_rate + recenter));
+}
+
+/* desired_small_rate = desired_world_rate - chassis_rate - measured_big_rate.
+ * Big feedforward is the filtered negative chassis rate. The small axis thus
+ * absorbs residual motion immediately, before a large position error builds. */
+static inline float CameraYawSmallResidual(float desired_world_rate, float big_feedforward,
+                                          float measured_big_rate)
+{
+    const float residual = desired_world_rate + big_feedforward - measured_big_rate;
+    return fmaxf(-CAMERA_SMALL_YAW_RESIDUAL_MAX_DPS, fminf(CAMERA_SMALL_YAW_RESIDUAL_MAX_DPS, residual));
+}
+
+static inline float CameraYawLimitSmallRate(float rate, float position, float lower, float upper)
+{
+    const float distance = rate > 0.0f ? upper - position : position - lower;
+    const float blend = fmaxf(0.0f, fminf(1.0f, distance / CAMERA_SMALL_YAW_LIMIT_BLEND_DEG));
+    return rate * blend;
+}
+
 static inline float CameraYawSpinLoad(const CameraYawHold *hold, float small_yaw_deg,
                                       float small_min_deg, float small_max_deg)
 {

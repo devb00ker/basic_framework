@@ -195,10 +195,12 @@ void ShootInit()
     };
     friction_config.can_init_config.tx_id = 8u;
     friction_l = DJIMotorInit(&friction_config);
+    DJIMotorStop(friction_l);
 
     friction_config.can_init_config.tx_id = 5u; // 右摩擦轮
     friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
     friction_r = DJIMotorInit(&friction_config);
+    DJIMotorStop(friction_r);
 
     // 拨盘电机
     Motor_Init_Config_s loader_config = {
@@ -247,6 +249,7 @@ void ShootInit()
         .motor_type = M2006 // 英雄使用m3508
     };
     loader = DJIMotorInit(&loader_config);
+    DJIMotorStop(loader);
 
     shoot_pub = PubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
     shoot_sub = SubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));

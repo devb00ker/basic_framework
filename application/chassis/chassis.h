@@ -21,6 +21,8 @@ typedef struct
     float body_vx_mps, body_vy_mps, body_wz_radps;
     float muzzle_yaw_deg, command_body_vx, command_body_vy;
     uint32_t muzzle_heading_valid;
+    float camera_spin_scale, camera_spin_load, camera_spin_overload_s;
+    uint32_t camera_spin_reducing;
 } Chassis_Debug_s;
 
 extern volatile Chassis_Debug_s chassis_debug;

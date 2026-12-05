@@ -32,6 +32,11 @@ static Subscriber_t* gimbal_feed_sub; // 云台反馈信息订阅者
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_send; // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
 
+static Publisher_t* shoot_cmd_pub;
+static Subscriber_t* shoot_feed_sub;
+static Shoot_Ctrl_Cmd_s shoot_cmd_send;
+static Shoot_Upload_Data_s shoot_fetch_data;
+
 static Robot_Status_e robot_state; // 机器人整体工作状态
 
 void RobotCMDInit()
@@ -41,6 +46,8 @@ void RobotCMDInit()
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
+    shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
+    shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
 
     chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
     chassis_feed_sub = SubRegister("chassis_feed", sizeof(Chassis_Upload_Data_s));
@@ -48,6 +55,11 @@ void RobotCMDInit()
     gimbal_cmd_send.yaw = 0;
     gimbal_cmd_send.pitch = 0;
     gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+    shoot_cmd_send.shoot_mode = SHOOT_OFF;
+    shoot_cmd_send.friction_mode = FRICTION_OFF;
+    shoot_cmd_send.load_mode = LOAD_STOP;
+    shoot_cmd_send.bullet_speed = SMALL_AMU_15;
+    shoot_cmd_send.lid_mode = LID_CLOSE;
 
     robot_state = ROBOT_READY; // 启动时机器人进入工作模式,后续加入所有应用初始化完成之后再进入
 }
@@ -74,6 +86,14 @@ static void RemoteControlSet()
 {
     chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    shoot_cmd_send.shoot_rate = 25.0f;
+    // Hold the left custom button to spin the wheels; the trigger alone cannot feed.
+    if (rc_data[TEMP].rc.custom_button_left)
+    {
+        shoot_cmd_send.shoot_mode = SHOOT_ON;
+        shoot_cmd_send.friction_mode = FRICTION_ON;
+        shoot_cmd_send.load_mode = rc_data[TEMP].rc.trigger_button ? LOAD_BURSTFIRE : LOAD_STOP;
+    }
 
     // 对调左右摇杆功能：右摇杆控制云台，左摇杆控制底盘（非美国手映射）。
     int16_t yaw_stick = rc_data[TEMP].rc.rocker_r_;
@@ -113,6 +133,13 @@ static void MouseKeyControlSet()
 {
     chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    shoot_cmd_send.shoot_rate = 100.0f;
+    if (rc_data[TEMP].key_count[KEY_PRESS][Key_F] % 2U)
+    {
+        shoot_cmd_send.shoot_mode = SHOOT_ON;
+        shoot_cmd_send.friction_mode = FRICTION_ON;
+        shoot_cmd_send.load_mode = rc_data[TEMP].mouse.press_l ? LOAD_BURSTFIRE : LOAD_STOP;
+    }
 
     // 底盘和云台控制可能需要添加系数
     /************************* chassis&gimbal ************************/
@@ -152,6 +179,9 @@ static void EmergencyHandler()
         robot_state = ROBOT_STOP;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+        shoot_cmd_send.shoot_mode = SHOOT_OFF;
+        shoot_cmd_send.friction_mode = FRICTION_OFF;
+        shoot_cmd_send.load_mode = LOAD_STOP;
         if (!was_stopped)
             LOGERROR("[CMD] emergency stop!");
     }
@@ -166,6 +196,10 @@ static void EmergencyHandler()
 
 static void ControlTask()
 {
+    // Reset every cycle, including invalid modes and transitions between inputs.
+    shoot_cmd_send.shoot_mode = SHOOT_OFF;
+    shoot_cmd_send.friction_mode = FRICTION_OFF;
+    shoot_cmd_send.load_mode = LOAD_STOP;
     // 根据遥控器右侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
     if (switch_is_mid(rc_data[TEMP].rc.switch_right))
     {
@@ -199,6 +233,7 @@ static void PublishMessageTask()
     VisionSetAttribute(gimbal_cmd_send.yaw, -gimbal_cmd_send.pitch, 0.0f, 1.0f);
 
     PubPushMessage(chassis_cmd_pub, (void*)&chassis_cmd_send);
+    PubPushMessage(shoot_cmd_pub, (void*)&shoot_cmd_send);
     PubPushMessage(gimbal_cmd_pub, (void*)&gimbal_cmd_send);
 }
 
@@ -206,6 +241,7 @@ static void PublishMessageTask()
 void RobotCMDTask()
 {
     SubGetMessage(chassis_feed_sub, (void*)&chassis_fetch_data);
+    SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
     SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
 
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成

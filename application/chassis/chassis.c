@@ -59,6 +59,7 @@ static uint32_t chassis_last_tick;
 static float power_budget_w = CHASSIS_DEFAULT_POWER_W;
 static float last_valid_limit_w = CHASSIS_DEFAULT_POWER_W;
 static uint32_t heading_log_tick;
+static uint32_t spin_status_tick;
 
 void ChassisInit()
 {
@@ -267,9 +268,8 @@ void ChassisTask()
     chassis_debug.input_vy = chassis_cmd_recv.vy;
     ChassisSlewVector(&ramp_vx, &ramp_vy, chassis_cmd_recv.vx, chassis_cmd_recv.vy,
                       CHASSIS_INPUT_ACCEL, CHASSIS_INPUT_DECEL, dt);
-    float spin_step = CHASSIS_SPIN_SLEW * dt;
-    float spin_delta = chassis_cmd_recv.wz - ramp_wz;
-    ramp_wz += fminf(fmaxf(spin_delta, -spin_step), spin_step);
+    ramp_wz = ChassisSpinSlew(ramp_wz, chassis_cmd_recv.wz,
+                              chassis_cmd_recv.chassis_mode == CHASSIS_ROTATE, dt);
     chassis_cmd_recv.wz = ramp_wz;
     chassis_feedback_data.spin_in_progress = ramp_wz != 0.0f ||
         (chassis_feedback_data.spin_in_progress && fabsf(wz) > 0.05f);
@@ -306,6 +306,20 @@ void ChassisTask()
 
     // 根据电机的反馈速度和IMU(如果有)计算真实速度
     EstimateSpeed();
+    chassis_debug.camera_spin_scale = camera_spin_governor.scale;
+    chassis_debug.camera_spin_load = camera_spin_governor.filtered_load;
+    chassis_debug.camera_spin_overload_s = camera_spin_governor.overload_s;
+    chassis_debug.camera_spin_reducing = camera_spin_governor.reducing;
+    if (chassis_cmd_recv.chassis_mode == CHASSIS_ROTATE &&
+        (uint32_t)(now - spin_status_tick) >= 1000u)
+    {
+        spin_status_tick = now;
+        LOGINFO("[spin-speed] scale_pct=%d load_pct=%d reducing=%d overload_ms=%d actual_cdps=%d power_ratio_pct=%d budget_w=%d",
+            (int)(camera_spin_governor.scale * 100.0f), (int)(camera_spin_governor.filtered_load * 100.0f),
+            (int)camera_spin_governor.reducing, (int)(camera_spin_governor.overload_s * 1000.0f),
+            (int)(wz * RAD_2_DEGREE * 100.0f), (int)(power_control_debug.allocation_ratio * 100.0f),
+            (int)power_budget_w);
+    }
 
     // // 获取裁判系统数据   建议将裁判系统与底盘分离，所以此处数据应使用消息中心发送
     // // 我方颜色id小于7是红色,大于7是蓝色,注意这里发送的是对方的颜色, 0:blue , 1:red

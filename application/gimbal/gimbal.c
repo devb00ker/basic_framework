@@ -1,5 +1,6 @@
 #include "gimbal.h"
 #include "bsp_log.h"
+#include "big_yaw_speed_control.h"
 #include "camera_yaw_hold.h"
 #include "daemon.h"
 #include "dji_motor.h"
@@ -260,6 +261,8 @@ static uint32_t yaw_tick, yaw_log_tick;
 static uint8_t yaw_manual_moving;
 static float yaw_input_idle_s, yaw_brake_remaining_s;
 static CameraYawHold camera_yaw_hold;
+static float big_spin_speed_ff;
+static float small_spin_speed_ff;
 
 static float YawClamp(float x, float lo, float hi)
 {
@@ -283,7 +286,10 @@ static void StopYaw(void)
 {
     DJIMotorStop(big_yaw);
     DJIMotorStop(small_yaw);
+    BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 0u);
     camera_yaw_hold = (CameraYawHold){0};
+    big_spin_speed_ff = 0.0f;
+    small_spin_speed_ff = 0.0f;
 }
 
 static DJIMotorInstance *InitYaw(CAN_HandleTypeDef *bus, uint8_t id,
@@ -318,24 +324,29 @@ void GimbalInit(void)
     yaw_imu = INS_Init();
     big_yaw = InitYaw(&hcan1, 3u, GIMBAL_BIG_YAW_ANGLE_KP, GIMBAL_BIG_YAW_SPEED_KP,
                       GIMBAL_BIG_YAW_MAX_SPEED_DPS, GIMBAL_BIG_YAW_CURRENT_LIMIT,
-                      &camera_yaw_hold.speed_feedforward_dps);
+                      &big_spin_speed_ff);
+    big_yaw->motor_controller.speed_PID.Improve = PID_Integral_Limit;
+    big_yaw->motor_controller.speed_PID.IntegralLimit = GIMBAL_BIG_YAW_SPIN_INTEGRAL_LIMIT;
     small_yaw = InitYaw(&hcan2, 2u, GIMBAL_SMALL_YAW_ANGLE_KP, GIMBAL_SMALL_YAW_SPEED_KP,
-                        GIMBAL_SMALL_YAW_MAX_SPEED_DPS, GIMBAL_SMALL_YAW_CURRENT_LIMIT, NULL);
+                        GIMBAL_SMALL_YAW_MAX_SPEED_DPS, GIMBAL_SMALL_YAW_CURRENT_LIMIT, &small_spin_speed_ff);
     InitPitchAxis();
     soft_min = ((int32_t)SMALL_YAW_SOFT_CW_ECD - (int32_t)SMALL_YAW_ZERO_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
     soft_max = ((int32_t)SMALL_YAW_SOFT_CCW_ECD - (int32_t)SMALL_YAW_ZERO_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
     yaw_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     yaw_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
-    LOGINFO("[gimbal] muzzle-drive-v1: measured big+small yaw heading; CAN1 ID3, CAN2 ID2/ID6");
+    LOGINFO("[gimbal] spin-follow-v4: big-yaw 300dps, bounded spin-only speed integral");
 }
 
 static void BeginYaw(void)
 {
+    BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 0u);
     small_zero_total = small_yaw->measure.total_angle - small_position;
     big_target = big_yaw->measure.total_angle;
     small_target = small_position;
     last_yaw_input = yaw_cmd.yaw;
     total_target = big_target + small_position;
+    big_spin_speed_ff = 0.0f;
+    small_spin_speed_ff = 0.0f;
     yaw_manual_moving = 0u;
     yaw_input_idle_s = yaw_brake_remaining_s = 0.0f;
     yaw_state = yaw_homed ? YAW_ACTIVE : YAW_HOME;
@@ -359,13 +370,30 @@ static void CoordinateYaw(float dt, float elapsed_s)
                               INS_ReadYaw(&camera_heading, CAMERA_YAW_IMU_TIMEOUT_MS);
     const float compensation = CameraYawHoldStep(&camera_yaw_hold, stabilize, camera_heading,
                                                   actual_total, input_step, elapsed_s);
+    BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, camera_yaw_hold.tracking);
     if (camera_yaw_hold.tracking)
     {
         total_target = camera_yaw_hold.relative_target_deg;
         big_target += compensation;
+        big_spin_speed_ff = CameraYawBigFeedforward(camera_yaw_hold.speed_feedforward_dps,
+            input_step / elapsed_s, small_position);
+        const float residual = CameraYawSmallResidual(input_step / elapsed_s,
+            camera_yaw_hold.speed_feedforward_dps, big_yaw->measure.speed_aps);
+        const float blend = dt / (CAMERA_SMALL_YAW_RESIDUAL_FILTER_S + dt);
+        small_spin_speed_ff += blend * (residual - small_spin_speed_ff);
+        // Apply the soft-boundary taper AFTER filtering so an old outward
+        // command cannot remain at the boundary. Inward motion stays available.
+        small_spin_speed_ff = CameraYawLimitSmallRate(small_spin_speed_ff, small_position, soft_min, soft_max);
     }
+    else
+    {
+        big_spin_speed_ff = 0.0f;
+        small_spin_speed_ff = 0.0f;
+    }
+    small_yaw->motor_controller.angle_PID.MaxOut =
+        GIMBAL_SMALL_YAW_MAX_SPEED_DPS - fabsf(small_spin_speed_ff);
     big_yaw->motor_controller.angle_PID.MaxOut =
-        GIMBAL_BIG_YAW_MAX_SPEED_DPS - fabsf(camera_yaw_hold.speed_feedforward_dps);
+        GIMBAL_BIG_YAW_MAX_SPEED_DPS - fabsf(big_spin_speed_ff);
     yaw_brake_remaining_s = fmaxf(0.0f, yaw_brake_remaining_s - dt);
     if (fabsf(input_step) > 0.0001f)
     {
@@ -482,11 +510,21 @@ void GimbalTask(void)
                 (int)(big_yaw->measure.speed_aps * 100.0f), (int)(small_yaw->measure.speed_aps * 100.0f),
                 (int)yaw_manual_moving);
         if (yaw_cmd.stabilize_camera_yaw)
-            LOGINFO("[camera-yaw] tracking=%d ff_cdps=%d heading_cdeg=%d target_cdeg=%d error_cdeg=%d",
+            LOGINFO("[camera-yaw] tracking=%d ff_cdps=%d heading_cdeg=%d target_cdeg=%d error_cdeg=%d small_ff_cdps=%d big_ff_cdps=%d",
                     (int)camera_yaw_hold.tracking, (int)(camera_yaw_hold.speed_feedforward_dps * 100.0f),
                     (int)(yaw_imu->YawTotalAngle * 100.0f),
                     (int)(camera_yaw_hold.heading_target_deg * 100.0f),
-                    (int)(camera_yaw_hold.heading_error_deg * 100.0f));
+                    (int)(camera_yaw_hold.heading_error_deg * 100.0f), (int)(small_spin_speed_ff * 100.0f),
+                    (int)(big_spin_speed_ff * 100.0f));
+        if (yaw_cmd.stabilize_camera_yaw)
+            LOGINFO("[big-yaw-speed] ref_cdps=%d actual_cdps=%d error_cdps=%d out=%d iout=%d ki=%d feedback_current=%d temp=%u",
+                    (int)(big_yaw->motor_controller.speed_PID.Ref * 100.0f),
+                    (int)(big_yaw->measure.speed_aps * 100.0f),
+                    (int)(big_yaw->motor_controller.speed_PID.Err * 100.0f),
+                    (int)big_yaw->motor_controller.speed_PID.Output,
+                    (int)big_yaw->motor_controller.speed_PID.Iout,
+                    (int)big_yaw->motor_controller.speed_PID.Ki,
+                    (int)big_yaw->measure.real_current, (unsigned)big_yaw->measure.temperature);
     }
     yaw_feedback.gimbal_imu_data = *yaw_imu;
     yaw_feedback.yaw_motor_single_round_angle = (uint16_t)big_yaw->measure.angle_single_round;
