@@ -14,9 +14,11 @@
 #include "bsp_log.h"
 #include "robot_def.h"
 
-static Vision_Recv_s recv_data;
 static Vision_Send_s send_data;
+#ifndef CBOARD_USB_NAVIGATION
+static Vision_Recv_s recv_data;
 static DaemonInstance* vision_daemon_instance;
+#endif
 
 void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Bullet_Speed_e bullet_speed)
 {
@@ -59,6 +61,7 @@ void RefereeSetAttribute(float current_HP, float stage_remain_time, float game_p
  *
  * @param id vision_usart_instance的地址,此处没用.
  */
+#ifndef CBOARD_USB_NAVIGATION
 static void VisionOfflineCallback(void* id)
 {
 #ifdef VISION_USE_UART
@@ -67,6 +70,7 @@ static void VisionOfflineCallback(void* id)
     memset(&recv_data, 0, sizeof(recv_data));
     LOGWARNING("[vision] vision offline, restart communication.");
 }
+#endif
 
 #ifdef VISION_USE_UART
 

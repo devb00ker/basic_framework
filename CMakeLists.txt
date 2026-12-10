@@ -43,6 +43,7 @@ add_definitions(
     -DUSE_HAL_DRIVER 
     -DSTM32F407xx 
     -DARM_MATH_CM4 
+    -DCBOARD_USB_NAVIGATION
     ) # need -D<macro> to define macro
 
 # add inc

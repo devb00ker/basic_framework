@@ -120,16 +120,39 @@ void ChassisInit()
  */
 static void Calculate()
 {
-    const float t[4] = {(-chassis_vx + chassis_vy) / (sqrt_2 * RADIUS_WHEEL),
-                       ( chassis_vx + chassis_vy) / (sqrt_2 * RADIUS_WHEEL),
-                       (-chassis_vx - chassis_vy) / (sqrt_2 * RADIUS_WHEEL),
-                       ( chassis_vx - chassis_vy) / (sqrt_2 * RADIUS_WHEEL)};
-    const float r[4] = {chassis_cmd_recv.wz * LF_CENTER / RADIUS_WHEEL,
-                      -chassis_cmd_recv.wz * RF_CENTER / RADIUS_WHEEL,
-                      -chassis_cmd_recv.wz * LB_CENTER / RADIUS_WHEEL,
-                       chassis_cmd_recv.wz * RB_CENTER / RADIUS_WHEEL};
-    float wheel[4], translation_scale;
-    chassis_debug.spin_scale = ChassisMixWheels(t, r, CHASSIS_WHEEL_MAX_RPM,
+    float t[4], r[4], wheel[4], translation_scale;
+    float wheel_limit = CHASSIS_WHEEL_MAX_RPM;
+#ifdef CBOARD_USB_NAVIGATION
+    if (chassis_cmd_recv.body_velocity_si)
+    {
+        /*
+         * Jetson uses the standard body frame: +x forward, +y left and +wz
+         * counter-clockwise.  Feed it through the same omni-wheel sign matrix
+         * as remote control; only the SI-to-rotor-RPM scale and speed cap differ.
+         */
+        const float arm_m = (HALF_WHEEL_BASE + HALF_TRACK_WIDTH) / 1000.0f;
+        const float rpm_per_mps = 60.0f * REDUCTION_RATIO_WHEEL /
+                                  (2.0f * PI * RADIUS_WHEEL / 1000.0f);
+        const float projection = rpm_per_mps / sqrt_2;
+        const float arm[4] = {arm_m, arm_m, arm_m, arm_m};
+        ChassisOmniTranslation(chassis_vx, chassis_vy, projection, t);
+        ChassisOmniRotation(chassis_cmd_recv.wz, arm, projection, r);
+        wheel_limit = CHASSIS_NAV_WHEEL_MAX_RPM;
+    }
+    else
+#endif
+    {
+        /*
+         * The formal remote-control interface uses historical axes. Convert
+         * them once to the same standard body frame used above:
+         * forward=-legacy_y, left=-legacy_x.
+         */
+        ChassisOmniTranslation(-chassis_vy, -chassis_vx,
+                               1.0f / (sqrt_2 * RADIUS_WHEEL), t);
+        const float arm[4] = {LF_CENTER, RF_CENTER, LB_CENTER, RB_CENTER};
+        ChassisOmniRotation(chassis_cmd_recv.wz, arm, 1.0f / RADIUS_WHEEL, r);
+    }
+    chassis_debug.spin_scale = ChassisMixWheels(t, r, wheel_limit,
                                 CHASSIS_SPIN_TRANSLATION_SHARE, wheel, &translation_scale);
     chassis_debug.translation_scale = translation_scale;
     vt_lf = wheel[0]; vt_rf = wheel[1]; vt_lb = wheel[2]; vt_rb = wheel[3];
@@ -202,6 +225,7 @@ static void EstimateSpeed()//aps(REDUCTION_RATIO_WHEEL)减速比 从转子速度
     chassis_debug.body_wz_radps = wz;
     chassis_feedback_data.real_vx = vx * cos_theta - vy * sin_theta;
     chassis_feedback_data.real_vy = +vx * sin_theta + vy * cos_theta;
+    chassis_feedback_data.real_wz = wz;
 }
 
 /* 机器人底盘控制核心任务 */
@@ -217,7 +241,8 @@ void ChassisTask()
     chassis_debug.dt_s = dt;
     chassis_debug.feedback_fault_mask = PowerControlFeedbackFaultMask();
     chassis_debug.command_invalid = !isfinite(chassis_cmd_recv.vx) || !isfinite(chassis_cmd_recv.vy) ||
-                                    !chassis_cmd_recv.muzzle_heading_valid ||
+                                    (!chassis_cmd_recv.body_velocity_si &&
+                                     !chassis_cmd_recv.muzzle_heading_valid) ||
                                     !isfinite(chassis_cmd_recv.offset_angle) ||
                                     chassis_cmd_recv.chassis_mode < CHASSIS_ZERO_FORCE ||
                                     chassis_cmd_recv.chassis_mode > CHASSIS_FOLLOW_GIMBAL_YAW;
@@ -254,6 +279,9 @@ void ChassisTask()
         // 保持旧版实际行为：枪口方向平移，不新增自动追云台旋转。
         chassis_cmd_recv.wz = 0.0f;
         break;
+    case CHASSIS_NAVIGATION:
+        /* Keep the Jetson-provided SI angular rate. */
+        break;
     case CHASSIS_ROTATE:
         chassis_cmd_recv.wz = CHASSIS_ROTATE_WZ *
             CameraSpinUpdate(&camera_spin_governor, chassis_cmd_recv.camera_yaw_load, dt);
@@ -284,7 +312,15 @@ void ChassisTask()
     float offset = isfinite(chassis_cmd_recv.offset_angle) ? chassis_cmd_recv.offset_angle : 0.0f;
     cos_theta = arm_cos_f32(offset * DEGREE_2_RAD);
     sin_theta = arm_sin_f32(offset * DEGREE_2_RAD);
-    ChassisMuzzleToBody(ramp_vx, ramp_vy, offset, &chassis_vx, &chassis_vy);
+    if (chassis_cmd_recv.body_velocity_si)
+    {
+        chassis_vx = ramp_vx;
+        chassis_vy = ramp_vy;
+        cos_theta = 1.0f;
+        sin_theta = 0.0f;
+    }
+    else
+        ChassisMuzzleToBody(ramp_vx, ramp_vy, offset, &chassis_vx, &chassis_vy);
     chassis_debug.muzzle_yaw_deg = offset;
     chassis_debug.muzzle_heading_valid = chassis_cmd_recv.muzzle_heading_valid;
     chassis_debug.command_body_vx = chassis_vx;

@@ -62,6 +62,7 @@ typedef struct
 
     DaemonInstance* daemon;
     uint32_t feed_cnt;
+    uint32_t last_feedback_ms; // HAL tick of the most recent decoded CAN feedback frame
     float dt;
 } DJIMotorInstance;
 

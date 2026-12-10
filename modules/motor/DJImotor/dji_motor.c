@@ -129,6 +129,7 @@ static void DecodeDJIMotor(CANInstance *_instance)
 
     DaemonReload(motor->daemon);
     motor->dt = DWT_GetDeltaT(&motor->feed_cnt);
+    motor->last_feedback_ms = HAL_GetTick();
 
     // 解析数据并对电流和速度进行滤波,电机的反馈报文具体格式见电机说明手册
     measure->last_ecd = measure->ecd;

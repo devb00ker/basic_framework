@@ -11,6 +11,9 @@
 #define SMALL_YAW_HARD_CCW_DELTA_COUNTS 503
 #define SMALL_YAW_HARD_LIMIT_TOLERANCE_COUNTS 20
 #define SMALL_YAW_HOME_TOLERANCE_DEG 3.0f // Handover window, not a change to ECD zero or soft limits.
+#define GIMBAL_NAV_ENTRY_TOLERANCE_DEG 3.0f
+#define GIMBAL_NAV_BIG_YAW_RUN_TOLERANCE_DEG 5.0f
+#define GIMBAL_NAV_BIG_YAW_FAULT_TIME_MS 100u
 
 #define PITCH_UP_SOFT_ECD 1743u
 #define PITCH_DOWN_SOFT_ECD 2480u // 46 counts (2.02 deg) inside the measured hard stop 2526.

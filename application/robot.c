@@ -12,6 +12,10 @@
 #include "gimbal.h"
 #include "chassis.h"
 #include "robot_cmd.h"
+#ifdef CBOARD_USB_NAVIGATION
+#include "navigation_adapter.h"
+#include "bsp_dwt.h"
+#endif
 
 
 void RobotInit()
@@ -28,6 +32,9 @@ void RobotInit()
     ShootInit();
     ChassisInit();
     GimbalInit();
+#ifdef CBOARD_USB_NAVIGATION
+    NavigationAdapterInit();
+#endif
 
 
     OSTaskInit(); // 创建基础任务
@@ -38,9 +45,20 @@ void RobotInit()
 
 void RobotTask()
 {
+#ifdef CBOARD_USB_NAVIGATION
+    const uint64_t robot_start_us = DWT_GetTimeline_us();
+#endif
     RobotCMDTask();
+#ifdef CBOARD_USB_NAVIGATION
+    /* RobotCMDTask samples the physical VT03 switch first, so the USB
+     * authorization flag cannot report the previous switch position. */
+    NavigationAdapterTask();
+#endif
     ShootTask();
     ChassisTask();
     GimbalTask();
+#ifdef CBOARD_USB_NAVIGATION
+    NavigationAdapterRecordRobotLoop(robot_start_us, DWT_GetTimeline_us());
+#endif
 
 }

@@ -13,6 +13,10 @@
 #include "chassis_math.h"
 #include "chassis_tuning.h"
 #include "gimbal_tuning.h"
+#ifdef CBOARD_USB_NAVIGATION
+#include "navigation_adapter.h"
+#include "gimbal.h"
+#endif
 
 #define chassis_remote_ratio 10.0
 #define chassis_power_buffer 2.0
@@ -25,7 +29,9 @@ static Chassis_Ctrl_Cmd_s chassis_cmd_send; // 发送给底盘应用的信息,�
 static Chassis_Upload_Data_s chassis_fetch_data; // 从底盘应用接收的反馈信息信息,底盘功率枪口热量与底盘运动状态等
 
 static RC_ctrl_t* rc_data; // 遥控器数据,初始化时返回
+#ifndef CBOARD_USB_NAVIGATION
 static Vision_Recv_s* vision_recv_data; // 视觉接收数据指针,初始化时返回
+#endif
 
 static Publisher_t* gimbal_cmd_pub; // 云台控制消息发布者
 static Subscriber_t* gimbal_feed_sub; // 云台反馈信息订阅者
@@ -38,11 +44,16 @@ static Shoot_Ctrl_Cmd_s shoot_cmd_send;
 static Shoot_Upload_Data_s shoot_fetch_data;
 
 static Robot_Status_e robot_state; // 机器人整体工作状态
+#ifdef CBOARD_USB_NAVIGATION
+static uint8_t startup_gimbal_homed;
+#endif
 
 void RobotCMDInit()
 {
     rc_data = RemoteControlInit(&huart1); // VT03 UART接在C板UART2，对应STM32 USART1
+#ifndef CBOARD_USB_NAVIGATION
     vision_recv_data = VisionInit(&huart1); // 当前VISION_USE_VCP模式使用USB虚拟串口，忽略此UART参数
+#endif
 
     gimbal_cmd_pub = PubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
     gimbal_feed_sub = SubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
@@ -62,6 +73,9 @@ void RobotCMDInit()
     shoot_cmd_send.lid_mode = LID_CLOSE;
 
     robot_state = ROBOT_READY; // 启动时机器人进入工作模式,后续加入所有应用初始化完成之后再进入
+#ifdef CBOARD_USB_NAVIGATION
+    startup_gimbal_homed = 0u;
+#endif
 }
 
 /**
@@ -84,6 +98,8 @@ static void CalcOffsetAngle()
  */
 static void RemoteControlSet()
 {
+    chassis_cmd_send.body_velocity_si = 0u;
+    gimbal_cmd_send.navigation_hold_zero = 0u;
     chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     shoot_cmd_send.shoot_rate = 25.0f;
@@ -129,8 +145,11 @@ static void RemoteControlSet()
  * @brief 控制输入为键鼠的模式和控制量设置
  *
  */
+#ifndef CBOARD_USB_NAVIGATION
 static void MouseKeyControlSet()
 {
+    chassis_cmd_send.body_velocity_si = 0u;
+    gimbal_cmd_send.navigation_hold_zero = 0u;
     chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     shoot_cmd_send.shoot_rate = 100.0f;
@@ -165,6 +184,28 @@ static void MouseKeyControlSet()
         chassis_cmd_send.vy *= chassis_power_buffer;
     }
 }
+#endif
+
+#ifdef CBOARD_USB_NAVIGATION
+static void NavigationControlSet(void)
+{
+    uint8_t active;
+    float vx, vy, wz;
+    NavigationAdapterGetCommand(&vx, &vy, &wz, &active);
+    chassis_cmd_send.chassis_mode = CHASSIS_NAVIGATION;
+    chassis_cmd_send.body_velocity_si = 1u;
+    chassis_cmd_send.vx = active ? vx : 0.0f;
+    chassis_cmd_send.vy = active ? vy : 0.0f;
+    chassis_cmd_send.wz = active ? wz : 0.0f;
+    /* Navigation fixes all three joints to their calibrated mechanical zero.
+     * The actual loops and PID parameters remain the formal gimbal code. */
+    gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    gimbal_cmd_send.navigation_hold_zero = 1u;
+    gimbal_cmd_send.stabilize_camera_yaw = 0u;
+    gimbal_cmd_send.yaw = 0.0f;
+    gimbal_cmd_send.pitch = 0.0f;
+}
+#endif
 
 /**
  * @brief  遥控器离线后紧急停止
@@ -200,6 +241,17 @@ static void ControlTask()
     shoot_cmd_send.shoot_mode = SHOOT_OFF;
     shoot_cmd_send.friction_mode = FRICTION_OFF;
     shoot_cmd_send.load_mode = LOAD_STOP;
+    chassis_cmd_send.body_velocity_si = 0u;
+    gimbal_cmd_send.navigation_hold_zero = 0u;
+#ifdef CBOARD_USB_NAVIGATION
+    const uint8_t online = RemoteControlIsOnline();
+    const uint8_t nav_switch = online && switch_is_down(rc_data[TEMP].rc.switch_right);
+    NavigationAdapterSetRemoteState(online, nav_switch,
+        online && switch_is_mid(rc_data[TEMP].rc.switch_right),
+        online && switch_is_mid(rc_data[TEMP].rc.switch_right) &&
+        (rc_data[TEMP].rc.dial > 400 || rc_data[TEMP].rc.dial < -400),
+        rc_data[TEMP].rc.mode_switch, rc_data[TEMP].rc.pause);
+#endif
     // 根据遥控器右侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
     if (switch_is_mid(rc_data[TEMP].rc.switch_right))
     {
@@ -208,9 +260,37 @@ static void ControlTask()
     }
     else if (switch_is_down(rc_data[TEMP].rc.switch_right))
     {
+#ifdef CBOARD_USB_NAVIGATION
+        // 正式固件把原键鼠档重映射为Jetson自主导航授权档。
+        NavigationControlSet();
+#else
         // 遥控器右侧开关状态为[下]，键鼠控制
         MouseKeyControlSet();
+#endif
     }
+
+#ifdef CBOARD_USB_NAVIGATION
+    /* One power-on homing gate required by the navigation firmware. The three
+     * axes still use the formal gimbal controllers; only their targets are
+     * forced to calibrated zero. Keep the chassis stopped until all axes are
+     * online and inside the 3-degree window. */
+    if (!startup_gimbal_homed && RemoteControlIsOnline() &&
+        switch_is_mid(rc_data[TEMP].rc.switch_right))
+    {
+        if (GimbalNavigationHoldHealthy())
+            startup_gimbal_homed = 1u;
+        else
+        {
+            chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+            chassis_cmd_send.body_velocity_si = 0u;
+            chassis_cmd_send.vx = chassis_cmd_send.vy = chassis_cmd_send.wz = 0.0f;
+            gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+            gimbal_cmd_send.navigation_hold_zero = 1u;
+            gimbal_cmd_send.stabilize_camera_yaw = 0u;
+            gimbal_cmd_send.yaw = gimbal_cmd_send.pitch = 0.0f;
+        }
+    }
+#endif
 
     // Cumulative pitch commands are not joint angles. The gimbal applies the
     // actual encoder soft limits, consuming blocked input at either endpoint.

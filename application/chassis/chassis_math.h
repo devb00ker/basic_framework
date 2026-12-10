@@ -124,6 +124,31 @@ static inline void ChassisSlewVector(float *x, float *y, float target_x, float t
     }
 }
 
+/*
+ * 本车四个45度全向轮共用的平移符号矩阵。
+ * 输入采用标准车体系：forward向前为正，left向左为正；
+ * 输出顺序固定为LF/RF/LB/RB，即ID1/ID2/ID4/ID3。
+ * scale只负责把输入单位换成电机转子RPM或旧遥控标度，不改变方向关系。
+ */
+static inline void ChassisOmniTranslation(float forward, float left, float scale,
+                                          float wheel[4])
+{
+    wheel[0] = (-forward + left) * scale;
+    wheel[1] = (-forward - left) * scale;
+    wheel[2] = ( forward + left) * scale;
+    wheel[3] = ( forward - left) * scale;
+}
+
+/* 同一轮序下的旋转符号矩阵；arm可为每个轮子的实际力臂。 */
+static inline void ChassisOmniRotation(float counter_clockwise, const float arm[4],
+                                       float scale, float wheel[4])
+{
+    wheel[0] =  counter_clockwise * arm[0] * scale;
+    wheel[1] = -counter_clockwise * arm[1] * scale;
+    wheel[2] = -counter_clockwise * arm[2] * scale;
+    wheel[3] =  counter_clockwise * arm[3] * scale;
+}
+
 /* 四轮同比例限幅，保留平移和旋转的混合比例。 */
 static inline float ChassisScaleWheels(float wheel[4], float max_rpm)
 {

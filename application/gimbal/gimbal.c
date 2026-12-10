@@ -26,6 +26,14 @@ static uint32_t pitch_home_start_tick;
 static uint8_t pitch_manual_moving;
 static float pitch_input_idle_s;
 
+static int16_t GimbalWrappedEncoderDelta(uint16_t ecd, uint16_t reference)
+{
+    int32_t delta = (int32_t)ecd - (int32_t)reference;
+    if (delta > 4096) delta -= 8192;
+    else if (delta < -4096) delta += 8192;
+    return (int16_t)delta;
+}
+
 static float ClampFloat(float value, float lower, float upper)
 {
     if (value < lower) return lower;
@@ -133,6 +141,16 @@ static void RunPitchHoming(void)
 
 static void RunPitchControl(float dt)
 {
+    if (gimbal_cmd_recv.navigation_hold_zero)
+    {
+        pitch_target_deg = 0.0f;
+        last_pitch_command_deg = gimbal_cmd_recv.pitch;
+        pitch_manual_moving = 0u;
+        pitch_input_idle_s = 0.0f;
+        DJIMotorSetRef(pitch_motor, pitch_horizon_total_deg);
+        DJIMotorEnable(pitch_motor);
+        return;
+    }
     const float delta = gimbal_cmd_recv.pitch - last_pitch_command_deg;
     const float step = ClampFloat(delta, -GIMBAL_MANUAL_PITCH_RATE_DPS * dt,
                                   GIMBAL_MANUAL_PITCH_RATE_DPS * dt);
@@ -263,6 +281,10 @@ static float yaw_input_idle_s, yaw_brake_remaining_s;
 static CameraYawHold camera_yaw_hold;
 static float big_spin_speed_ff;
 static float small_spin_speed_ff;
+static volatile GimbalNavigationDiagnostics nav_diag;
+static uint8_t nav_hold_acquired;
+static uint8_t nav_big_hold_fault_latched;
+static uint32_t nav_big_violation_start_ms;
 
 static float YawClamp(float x, float lo, float hi)
 {
@@ -275,6 +297,12 @@ static int32_t SmallDelta(void)
     if (d > 4096) d -= 8192;
     else if (d < -4096) d += 8192;
     return d;
+}
+
+static float BigZeroTarget(void)
+{
+    const int16_t error = GimbalWrappedEncoderDelta(big_yaw->measure.ecd, YAW_CHASSIS_ALIGN_ECD);
+    return big_yaw->measure.total_angle - (float)error * GIMBAL_ENCODER_DEG_PER_COUNT;
 }
 
 static uint8_t YawOnline(DJIMotorInstance *m)
@@ -492,6 +520,23 @@ void GimbalTask(void)
                 LOGINFO("[dual-yaw] small yaw homed; coordinated control enabled");
             }
         }
+        else if (yaw_cmd.navigation_hold_zero)
+        {
+            /* Reuse the formal angle/speed loops, but command the calibrated
+             * nearest-turn mechanical zeros instead of a manual/IMU heading. */
+            BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 0u);
+            camera_yaw_hold = (CameraYawHold){0};
+            big_spin_speed_ff = 0.0f;
+            small_spin_speed_ff = 0.0f;
+            big_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_BIG_YAW_MAX_SPEED_DPS;
+            small_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_SMALL_YAW_HOME_MAX_SPEED_DPS;
+            big_target = BigZeroTarget();
+            small_target = 0.0f;
+            total_target = big_target;
+            last_yaw_input = yaw_cmd.yaw;
+            DJIMotorSetRef(big_yaw, big_target);
+            DJIMotorSetRef(small_yaw, small_zero_total);
+        }
         else CoordinateYaw(dt, elapsed_s);
         DJIMotorEnable(big_yaw);
         DJIMotorEnable(small_yaw);
@@ -538,4 +583,110 @@ void GimbalTask(void)
         yaw_feedback.big_yaw_ecd < 8192u && yaw_feedback.small_yaw_ecd < 8192u;
     yaw_feedback.camera_yaw_load = CameraYawSpinLoad(&camera_yaw_hold, small_position, soft_min, soft_max);
     PubPushMessage(yaw_pub, &yaw_feedback);
+}
+
+uint8_t GimbalNavigationHoldHealthy(void)
+{
+    const uint32_t now = HAL_GetTick();
+    const uint8_t commanded = yaw_cmd.navigation_hold_zero &&
+                              yaw_cmd.gimbal_mode == GIMBAL_GYRO_MODE;
+    const uint8_t big_online = YawOnline(big_yaw);
+    const uint8_t small_online = YawOnline(small_yaw);
+    const uint8_t pitch_online = PitchFeedbackValid();
+    const float big_signed_error = (float)GimbalWrappedEncoderDelta(
+        big_yaw->measure.ecd, YAW_CHASSIS_ALIGN_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
+    const float small_signed_error = (float)GimbalWrappedEncoderDelta(
+        small_yaw->measure.ecd, SMALL_YAW_ZERO_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
+    const float pitch_signed_error = (float)GimbalWrappedEncoderDelta(
+        pitch_motor->measure.ecd, PITCH_HORIZON_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
+    const float big_error = fabsf(big_signed_error);
+    const float small_error = fabsf(small_signed_error);
+    const float pitch_error = fabsf(pitch_signed_error);
+
+    nav_diag.sample_tick_ms = now;
+    nav_diag.big_yaw_ecd = big_yaw->measure.ecd;
+    nav_diag.small_yaw_ecd = small_yaw->measure.ecd;
+    nav_diag.pitch_ecd = pitch_motor->measure.ecd;
+    nav_diag.big_yaw_feedback_age_ms = big_yaw->feed_cnt ?
+        (uint32_t)(now - big_yaw->last_feedback_ms) : 0xFFFFFFFFu;
+    nav_diag.small_yaw_feedback_age_ms = small_yaw->feed_cnt ?
+        (uint32_t)(now - small_yaw->last_feedback_ms) : 0xFFFFFFFFu;
+    nav_diag.pitch_feedback_age_ms = pitch_motor->feed_cnt ?
+        (uint32_t)(now - pitch_motor->last_feedback_ms) : 0xFFFFFFFFu;
+    nav_diag.big_yaw_error_cdeg = (int32_t)(big_signed_error * 100.0f);
+    nav_diag.small_yaw_error_cdeg = (int32_t)(small_signed_error * 100.0f);
+    nav_diag.pitch_error_cdeg = (int32_t)(pitch_signed_error * 100.0f);
+    nav_diag.navigation_hold_commanded = commanded;
+    nav_diag.big_yaw_online = big_online;
+    nav_diag.small_yaw_online = small_online;
+    nav_diag.pitch_online = pitch_online;
+    nav_diag.yaw_state = (uint8_t)yaw_state;
+    nav_diag.pitch_state = (uint8_t)pitch_state;
+
+    if (!commanded)
+    {
+        nav_hold_acquired = 0u;
+        nav_big_hold_fault_latched = 0u;
+        nav_big_violation_start_ms = 0u;
+        nav_diag.big_yaw_violation_ms = 0u;
+        nav_diag.hold_acquired = 0u;
+        nav_diag.hold_fault_latched = 0u;
+        nav_diag.hold_healthy = 0u;
+        return 0u;
+    }
+
+    if (!big_online || !small_online || !pitch_online ||
+        yaw_state != YAW_ACTIVE || pitch_state != PITCH_ACTIVE)
+    {
+        nav_diag.hold_acquired = nav_hold_acquired;
+        nav_diag.hold_fault_latched = nav_big_hold_fault_latched;
+        nav_diag.hold_healthy = 0u;
+        return 0u;
+    }
+
+    if (!nav_hold_acquired)
+    {
+        if (big_error <= GIMBAL_NAV_ENTRY_TOLERANCE_DEG &&
+            small_error <= GIMBAL_NAV_ENTRY_TOLERANCE_DEG &&
+            pitch_error <= GIMBAL_NAV_ENTRY_TOLERANCE_DEG)
+        {
+            nav_hold_acquired = 1u;
+            nav_big_hold_fault_latched = 0u;
+            nav_big_violation_start_ms = 0u;
+        }
+        nav_diag.hold_acquired = nav_hold_acquired;
+        nav_diag.hold_fault_latched = nav_big_hold_fault_latched;
+        nav_diag.hold_healthy = nav_hold_acquired;
+        return nav_hold_acquired;
+    }
+
+    if (big_error > GIMBAL_NAV_BIG_YAW_RUN_TOLERANCE_DEG)
+    {
+        if (nav_big_violation_start_ms == 0u)
+        {
+            nav_big_violation_start_ms = now;
+            nav_diag.big_yaw_violation_ms = 0u;
+        }
+        else
+            nav_diag.big_yaw_violation_ms = (uint32_t)(now - nav_big_violation_start_ms);
+        if (nav_diag.big_yaw_violation_ms >= GIMBAL_NAV_BIG_YAW_FAULT_TIME_MS)
+            nav_big_hold_fault_latched = 1u;
+    }
+    else
+    {
+        nav_big_violation_start_ms = 0u;
+        nav_diag.big_yaw_violation_ms = 0u;
+    }
+
+    nav_diag.hold_acquired = nav_hold_acquired;
+    nav_diag.hold_fault_latched = nav_big_hold_fault_latched;
+    nav_diag.hold_healthy = !nav_big_hold_fault_latched &&
+        small_error <= GIMBAL_NAV_ENTRY_TOLERANCE_DEG &&
+        pitch_error <= GIMBAL_NAV_ENTRY_TOLERANCE_DEG;
+    return nav_diag.hold_healthy;
+}
+
+const volatile GimbalNavigationDiagnostics *GimbalNavigationGetDiagnostics(void)
+{
+    return &nav_diag;
 }

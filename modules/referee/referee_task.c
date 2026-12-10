@@ -187,6 +187,9 @@ static void MyUIRefresh(referee_info_t *referee_recv_info, Referee_Interactive_i
             case CHASSIS_NO_FOLLOW:
                 UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "nofollow ");
                 break;
+            case CHASSIS_NAVIGATION:
+                UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "navigate ");
+                break;
             case CHASSIS_FOLLOW_GIMBAL_YAW:
                 UICharDraw(&UI_State_dyn[0], "sd0", UI_Graph_Change, 8, UI_Color_Main, 15, 2, 270, 750, "follow   ");
                 break;

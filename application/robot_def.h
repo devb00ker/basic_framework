@@ -19,7 +19,13 @@
 /* 开发板类型定义,烧录时注意不要弄错对应功能;修改定义后需要重新编译,只能存在一个定义! */
 #define ONE_BOARD // 单板控制整车
 
-#define VISION_USE_VCP  // 使用虚拟串口发送视觉数据
+/* Jetson navigation owns the only USB CDC endpoint. Vision VCP must remain
+ * disabled in this build so it cannot replace the navigation RX callback or
+ * share an in-flight transmit buffer. Define VISION_USE_UART separately when
+ * a dedicated vision UART is wired and required. */
+#ifndef CBOARD_USB_NAVIGATION
+#define VISION_USE_VCP
+#endif
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
@@ -86,6 +92,7 @@ typedef enum
     CHASSIS_ZERO_FORCE = 0, // 电流零输入
     CHASSIS_ROTATE, // 小陀螺模式
     CHASSIS_NO_FOLLOW, // 不跟随，允许全向平移
+    CHASSIS_NAVIGATION, // Jetson车体系SI速度，仅供正式导航入口
     CHASSIS_FOLLOW_GIMBAL_YAW, // 跟随模式，底盘叠加角度环控制
 } chassis_mode_e;
 
@@ -150,6 +157,7 @@ typedef struct
     int chassis_speed_buff;
     uint8_t muzzle_heading_valid;
     float camera_yaw_load;
+    uint8_t body_velocity_si; // 1: vx/vy为m/s、wz为rad/s，不做枪口坐标转换
     // UI部分
     //  ...
 } Chassis_Ctrl_Cmd_s;
@@ -162,6 +170,7 @@ typedef struct
     float pitch;
     gimbal_mode_e gimbal_mode;
     uint8_t stabilize_camera_yaw;
+    uint8_t navigation_hold_zero; // 固定大/小yaw与pitch机械零位
 } Gimbal_Ctrl_Cmd_s;
 
 // cmd发布的发射控制数据,由shoot订阅
