@@ -18,8 +18,11 @@
 #define CHASSIS_CAMERA_SPIN_RECOVERY_LOAD     0.98f
 #define CHASSIS_CAMERA_SPIN_SEVERE_LOAD       1.50f
 #define CHASSIS_WHEEL_MAX_RPM               4500.0f  /* 正式遥控/小陀螺轮速上限 */
+#define CHASSIS_NAV_MIN_SPEED_MPS             0.4f  /* Nonzero translation magnitude; zero remains STOP. */
+/* Current remote full stick: 20 * 10 * 660 * 2*pi / (60 * 19 * 1000). */
+#define CHASSIS_NAV_MAX_SPEED_MPS       0.7275267f
 #ifdef CBOARD_USB_NAVIGATION
-#define CHASSIS_NAV_WHEEL_MAX_RPM            800.0f  /* 导航仅降低轮速上限，其余底盘控制沿用正式逻辑 */
+#define CHASSIS_NAV_WHEEL_MAX_RPM CHASSIS_WHEEL_MAX_RPM /* Same rotor RPM cap as remote. */
 #endif
 #define CHASSIS_STICK_DEADBAND                10
 #define CHASSIS_HEADING_TIMEOUT_MS            50u

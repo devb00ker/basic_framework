@@ -104,6 +104,21 @@ static inline void ChassisLimitVector(float *x, float *y, float limit)
     }
 }
 
+/* Apply only after a fresh navigation command passes all authorization gates.
+ * Preserve direction and exact zero, including pure rotation/timeout STOP. */
+static inline void ChassisNavigationTranslation(float *x, float *y)
+{
+    const float speed = hypotf(*x, *y);
+    if (speed > 0.0f)
+    {
+        const float target = fminf(CHASSIS_NAV_MAX_SPEED_MPS,
+                                  fmaxf(CHASSIS_NAV_MIN_SPEED_MPS, speed));
+        // Divide components first so tiny finite input cannot overflow a scale.
+        *x = (*x / speed) * target;
+        *y = (*y / speed) * target;
+    }
+}
+
 static inline void ChassisSlewVector(float *x, float *y, float target_x, float target_y,
                                     float accel, float decel, float dt)
 {
