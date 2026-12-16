@@ -22,6 +22,9 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
+#ifdef CBOARD_USB_NAVIGATION
+#include "usb_navigation.h"
+#endif
 
 /* USER CODE END INCLUDE */
 
@@ -167,6 +170,9 @@ static int8_t CDC_Init_FS(void)
 static int8_t CDC_DeInit_FS(void)
 {
   /* USER CODE BEGIN 4 */
+#ifdef CBOARD_USB_NAVIGATION
+  USBNavigation_NotifyDisconnect();
+#endif
   return (USBD_OK);
   /* USER CODE END 4 */
 }

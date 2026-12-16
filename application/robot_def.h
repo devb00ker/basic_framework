@@ -171,6 +171,11 @@ typedef struct
     gimbal_mode_e gimbal_mode;
     uint8_t stabilize_camera_yaw;
     uint8_t navigation_hold_zero; // 固定大/小yaw与pitch机械零位
+    uint8_t scan_auto_requested; // Physical S detent; independent of Jetson heartbeat.
+    uint8_t scan_manual_override;
+    uint8_t scan_link_blocked;
+    uint8_t scan_paused;
+    float scan_manual_rate_dps;
 } Gimbal_Ctrl_Cmd_s;
 
 // cmd发布的发射控制数据,由shoot订阅

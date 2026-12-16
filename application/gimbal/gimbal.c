@@ -10,6 +10,14 @@
 #include "robot_def.h"
 #include "chassis_math.h"
 
+static GimbalAimTarget aim_target;
+static GimbalAimTarget control_aim;
+static GimbalScanState scan_state;
+static uint8_t scan_owned_yaw;
+static uint8_t scan_holding_angle;
+static uint8_t scan_chassis_sample_valid;
+static float scan_last_chassis_heading;
+
 typedef enum { PITCH_WAIT_FEEDBACK = 0, PITCH_HOMING, PITCH_ACTIVE, PITCH_HARD_RANGE_FAULT,
                PITCH_HOME_TIMEOUT_FAULT } PitchState;
 static DJIMotorInstance *pitch_motor;
@@ -51,7 +59,8 @@ static int16_t WrappedEncoderDelta(uint16_t ecd, uint16_t reference)
 
 static uint8_t PitchFeedbackValid(void)
 {
-    return (uint8_t)(pitch_motor->feed_cnt != 0u && DaemonIsOnline(pitch_motor->daemon));
+    return (uint8_t)(pitch_motor->feed_cnt != 0u && DaemonIsOnline(pitch_motor->daemon) &&
+        (uint32_t)(HAL_GetTick() - pitch_motor->last_feedback_ms) <= GIMBAL_SCAN_FEEDBACK_TIMEOUT_MS);
 }
 
 static uint8_t PitchWithinHardRange(void)
@@ -159,6 +168,17 @@ static void RunPitchControl(float dt)
     const float upper = (float)WrappedEncoderDelta(PITCH_HORIZON_ECD, PITCH_UP_SOFT_ECD) *
                         GIMBAL_ENCODER_DEG_PER_COUNT;
     last_pitch_command_deg = gimbal_cmd_recv.pitch;
+    if (scan_state.scan_mode == GIMBAL_SCAN_TRACK && scan_state.aim_valid)
+    {
+        const float desired = ClampFloat(control_aim.pitch_joint_deg, lower, upper);
+        pitch_target_deg += ClampFloat(desired - pitch_target_deg,
+            -GIMBAL_MANUAL_PITCH_RATE_DPS * dt, GIMBAL_MANUAL_PITCH_RATE_DPS * dt);
+        pitch_manual_moving = 0u;
+        pitch_input_idle_s = 0.0f;
+        DJIMotorSetRef(pitch_motor, pitch_horizon_total_deg - pitch_target_deg);
+        DJIMotorEnable(pitch_motor);
+        return;
+    }
     if (fabsf(step) > 0.0001f)
     {
         pitch_manual_moving = 1u;
@@ -285,6 +305,11 @@ static volatile GimbalNavigationDiagnostics nav_diag;
 static uint8_t nav_hold_acquired;
 static uint8_t nav_big_hold_fault_latched;
 static uint32_t nav_big_violation_start_ms;
+static uint8_t big_angle_fault;
+static uint8_t big_sample_seen;
+static uint16_t big_last_ecd;
+static uint16_t big_reference_epoch = 1u;
+static uint32_t big_last_sample_ms, big_valid_since_ms;
 
 static float YawClamp(float x, float lo, float hi)
 {
@@ -307,7 +332,38 @@ static float BigZeroTarget(void)
 
 static uint8_t YawOnline(DJIMotorInstance *m)
 {
-    return (uint8_t)(m->feed_cnt != 0u && DaemonIsOnline(m->daemon));
+    return (uint8_t)(m->feed_cnt != 0u && DaemonIsOnline(m->daemon) &&
+        m->measure.ecd < 8192u && isfinite(m->measure.speed_aps) &&
+        (uint32_t)(HAL_GetTick() - m->last_feedback_ms) <= GIMBAL_SCAN_FEEDBACK_TIMEOUT_MS);
+}
+
+static void CheckBigYawContinuity(uint32_t now)
+{
+    if (!YawOnline(big_yaw)) {
+        big_sample_seen = 0u;
+        big_valid_since_ms = now;
+        return;
+    }
+    const uint32_t tick = big_yaw->last_feedback_ms;
+    if (big_sample_seen && tick == big_last_sample_ms) return;
+    if (big_sample_seen) {
+        const float motion = fabsf((float)GimbalWrappedEncoderDelta(big_yaw->measure.ecd,
+            big_last_ecd) * GIMBAL_ENCODER_DEG_PER_COUNT);
+        const float allowed = 2.0f + GIMBAL_BIG_YAW_MAX_SPEED_DPS *
+            (float)(uint32_t)(tick - big_last_sample_ms) * 0.001f;
+        if (motion > allowed) {
+            if (!big_angle_fault && ++big_reference_epoch == 0u) big_reference_epoch = 1u;
+            big_angle_fault = 1u;
+            big_valid_since_ms = now;
+        }
+    } else
+        big_valid_since_ms = now;
+    big_sample_seen = 1u;
+    big_last_ecd = big_yaw->measure.ecd;
+    big_last_sample_ms = tick;
+    if (big_angle_fault && !yaw_cmd.scan_auto_requested &&
+        (uint32_t)(now - big_valid_since_ms) >= 100u)
+        big_angle_fault = 0u;
 }
 
 static void StopYaw(void)
@@ -318,6 +374,9 @@ static void StopYaw(void)
     camera_yaw_hold = (CameraYawHold){0};
     big_spin_speed_ff = 0.0f;
     small_spin_speed_ff = 0.0f;
+    DJIMotorOuterLoop(big_yaw, ANGLE_LOOP);
+    scan_owned_yaw = 0u;
+    scan_holding_angle = 0u;
 }
 
 static DJIMotorInstance *InitYaw(CAN_HandleTypeDef *bus, uint8_t id,
@@ -362,7 +421,7 @@ void GimbalInit(void)
     soft_max = ((int32_t)SMALL_YAW_SOFT_CCW_ECD - (int32_t)SMALL_YAW_ZERO_ECD) * GIMBAL_ENCODER_DEG_PER_COUNT;
     yaw_pub = PubRegister("gimbal_feed", sizeof(Gimbal_Upload_Data_s));
     yaw_sub = SubRegister("gimbal_cmd", sizeof(Gimbal_Ctrl_Cmd_s));
-    LOGINFO("[gimbal] spin-follow-v4: big-yaw 300dps, bounded spin-only speed integral");
+    LOGINFO("[gimbal] remote-spin + local SEARCH/TRACK arbiter; bounded big-yaw speed PI");
 }
 
 static void BeginYaw(void)
@@ -477,6 +536,97 @@ static void CoordinateYaw(float dt, float elapsed_s)
     DJIMotorSetRef(small_yaw, small_zero_total + small_target);
 }
 
+void GimbalSubmitAimTarget(float yaw_world_deg, float pitch_joint_deg, uint8_t valid)
+{
+    const uint32_t irq = __get_PRIMASK();
+    __disable_irq();
+    aim_target = (GimbalAimTarget){ .yaw_world_deg = yaw_world_deg,
+        .pitch_joint_deg = pitch_joint_deg, .sample_time_ms = HAL_GetTick(),
+        .seen = 1u, .valid = valid && isfinite(yaw_world_deg) && isfinite(pitch_joint_deg) };
+    __set_PRIMASK(irq);
+}
+
+void GimbalGetScanState(GimbalScanState *state)
+{
+    /* State is owned by the robot task, the same task serializing USB feedback. */
+    *state = scan_state;
+}
+
+static void UpdateScanState(uint32_t now, float elapsed_s, uint8_t enabled, int32_t small_delta)
+{
+    GimbalScanInput in = {0};
+    in.enabled = enabled;
+    in.auto_requested = yaw_cmd.scan_auto_requested;
+    in.manual_override = yaw_cmd.scan_manual_override;
+    in.manual_rate_dps = yaw_cmd.scan_manual_rate_dps;
+    in.link_blocked = yaw_cmd.scan_link_blocked;
+    in.ready = yaw_state == YAW_ACTIVE && pitch_state == PITCH_ACTIVE && !yaw_cmd.navigation_hold_zero;
+    in.angle_valid = YawOnline(big_yaw) && !big_angle_fault;
+    if (big_angle_fault) in.faults |= GIMBAL_SCAN_FAULT_YAW_FEEDBACK;
+    if (!YawOnline(big_yaw) || !YawOnline(small_yaw)) in.faults |= GIMBAL_SCAN_FAULT_YAW_FEEDBACK;
+    if (!PitchFeedbackValid()) in.faults |= GIMBAL_SCAN_FAULT_PITCH_FEEDBACK;
+    if (yaw_state == YAW_FAULT || pitch_state == PITCH_HARD_RANGE_FAULT ||
+        pitch_state == PITCH_HOME_TIMEOUT_FAULT || !PitchWithinHardRange() ||
+        small_delta < -SMALL_YAW_HARD_CW_DELTA_COUNTS - SMALL_YAW_HARD_LIMIT_TOLERANCE_COUNTS ||
+        small_delta > SMALL_YAW_HARD_CCW_DELTA_COUNTS + SMALL_YAW_HARD_LIMIT_TOLERANCE_COUNTS)
+        in.faults |= GIMBAL_SCAN_FAULT_AXIS_RANGE;
+    if (yaw_cmd.scan_paused) in.faults |= GIMBAL_SCAN_FAULT_PAUSE;
+    const uint32_t irq = __get_PRIMASK();
+    __disable_irq();
+    in.aim = aim_target;
+    __set_PRIMASK(irq);
+    control_aim = in.aim;
+    float heading;
+    const uint8_t imu_ok = INS_ReadYaw(&heading, CAMERA_YAW_IMU_TIMEOUT_MS) && isfinite(heading);
+    if (imu_ok && in.angle_valid) {
+        const float chassis_heading = heading - big_yaw->measure.total_angle - small_position;
+        in.big_world_deg = heading - small_position;
+        if (scan_chassis_sample_valid && elapsed_s > 0.0f && elapsed_s <= 0.02f)
+            in.chassis_rate_dps = (chassis_heading - scan_last_chassis_heading) / elapsed_s;
+        scan_last_chassis_heading = chassis_heading;
+        scan_chassis_sample_valid = 1u;
+    } else
+        scan_chassis_sample_valid = 0u;
+    if (in.auto_requested && in.aim.seen && in.aim.valid &&
+        (uint32_t)(now - in.aim.sample_time_ms) <= GIMBAL_AIM_TIMEOUT_MS &&
+        (!imu_ok || fabsf(in.chassis_rate_dps) > CAMERA_YAW_MAX_SAMPLE_RATE_DPS))
+        in.faults |= GIMBAL_SCAN_FAULT_IMU;
+    /* Seed from measured motion when changing from the remote controller. */
+    if (!scan_owned_yaw && in.auto_requested && in.ready)
+        scan_state.requested_yaw_rate_degps = big_yaw->measure.speed_aps;
+    GimbalScanStep(&scan_state, &in, now, elapsed_s);
+}
+
+static void RunScanYaw(void)
+{
+    if (!scan_owned_yaw) {
+        scan_owned_yaw = 1u;
+        scan_holding_angle = 0u;
+        camera_yaw_hold = (CameraYawHold){0};
+        yaw_manual_moving = 0u;
+    }
+    big_spin_speed_ff = small_spin_speed_ff = 0.0f;
+    last_yaw_input = yaw_cmd.yaw; /* Consume manual cumulative input while this owner is active. */
+    const float rate = scan_state.requested_yaw_rate_degps;
+    if (fabsf(rate) > 0.0001f) {
+        scan_holding_angle = 0u;
+        BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 1u);
+        DJIMotorOuterLoop(big_yaw, SPEED_LOOP);
+        DJIMotorSetRef(big_yaw, rate);
+    } else {
+        if (!scan_holding_angle) big_target = big_yaw->measure.total_angle;
+        scan_holding_angle = 1u;
+        BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 0u);
+        DJIMotorOuterLoop(big_yaw, ANGLE_LOOP);
+        big_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_TRACK_MAX_RATE_DPS;
+        DJIMotorSetRef(big_yaw, big_target);
+    }
+    small_target = 0.0f;
+    total_target = big_yaw->measure.total_angle + small_position;
+    small_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_SMALL_YAW_HOME_MAX_SPEED_DPS;
+    DJIMotorSetRef(small_yaw, small_zero_total);
+}
+
 void GimbalTask(void)
 {
     const uint32_t now = HAL_GetTick();
@@ -488,6 +638,8 @@ void GimbalTask(void)
     small_position = delta * GIMBAL_ENCODER_DEG_PER_COUNT;
     const uint8_t online = YawOnline(big_yaw) && YawOnline(small_yaw);
     const uint8_t active = yaw_cmd.gimbal_mode == GIMBAL_GYRO_MODE || yaw_cmd.gimbal_mode == GIMBAL_AIM_MODE;
+    CheckBigYawContinuity(now);
+    UpdateScanState(now, elapsed_s, active, delta);
     if (!online || !active)
     {
         StopYaw();
@@ -537,9 +689,30 @@ void GimbalTask(void)
             DJIMotorSetRef(big_yaw, big_target);
             DJIMotorSetRef(small_yaw, small_zero_total);
         }
-        else CoordinateYaw(dt, elapsed_s);
-        DJIMotorEnable(big_yaw);
-        DJIMotorEnable(small_yaw);
+        else if (yaw_cmd.scan_auto_requested ||
+                 (scan_owned_yaw && fabsf(scan_state.requested_yaw_rate_degps) > 0.0001f))
+        {
+            if (scan_state.scan_mode != GIMBAL_SCAN_FAULT) RunScanYaw();
+        }
+        else
+        {
+            if (scan_owned_yaw)
+            {
+                DJIMotorOuterLoop(big_yaw, ANGLE_LOOP);
+                big_target = big_yaw->measure.total_angle;
+                total_target = big_target + small_position;
+                last_yaw_input = yaw_cmd.yaw;
+                scan_owned_yaw = scan_holding_angle = 0u;
+            }
+            CoordinateYaw(dt, elapsed_s);
+        }
+        if (yaw_cmd.scan_auto_requested && scan_state.scan_mode == GIMBAL_SCAN_FAULT)
+            StopYaw();
+        else
+        {
+            DJIMotorEnable(big_yaw);
+            DJIMotorEnable(small_yaw);
+        }
     }
     PitchTask(dt, &yaw_cmd);
     if (now - yaw_log_tick >= 1000u)
@@ -604,9 +777,12 @@ uint8_t GimbalNavigationHoldHealthy(void)
     const float pitch_error = fabsf(pitch_signed_error);
 
     nav_diag.sample_tick_ms = now;
+    nav_diag.big_yaw_sample_time_ms = big_yaw->feed_cnt ?
+        big_yaw->last_feedback_ms : 0u;
     nav_diag.big_yaw_ecd = big_yaw->measure.ecd;
     nav_diag.small_yaw_ecd = small_yaw->measure.ecd;
     nav_diag.pitch_ecd = pitch_motor->measure.ecd;
+    nav_diag.big_yaw_rate_degps = big_yaw->measure.speed_aps;
     nav_diag.big_yaw_feedback_age_ms = big_yaw->feed_cnt ?
         (uint32_t)(now - big_yaw->last_feedback_ms) : 0xFFFFFFFFu;
     nav_diag.small_yaw_feedback_age_ms = small_yaw->feed_cnt ?
@@ -622,6 +798,8 @@ uint8_t GimbalNavigationHoldHealthy(void)
     nav_diag.pitch_online = pitch_online;
     nav_diag.yaw_state = (uint8_t)yaw_state;
     nav_diag.pitch_state = (uint8_t)pitch_state;
+    nav_diag.big_yaw_angle_valid = big_online && !big_angle_fault;
+    nav_diag.reference_epoch = big_reference_epoch;
 
     if (!commanded)
     {

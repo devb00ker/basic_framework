@@ -16,6 +16,7 @@
 #ifdef CBOARD_USB_NAVIGATION
 #include "navigation_adapter.h"
 #include "gimbal.h"
+#include "usb_navigation.h"
 #endif
 
 #define chassis_remote_ratio 10.0
@@ -197,13 +198,16 @@ static void NavigationControlSet(void)
     chassis_cmd_send.vx = active ? vx : 0.0f;
     chassis_cmd_send.vy = active ? vy : 0.0f;
     chassis_cmd_send.wz = active ? wz : 0.0f;
-    /* Navigation fixes all three joints to their calibrated mechanical zero.
-     * The actual loops and PID parameters remain the formal gimbal code. */
+    /* GimbalTask is the sole yaw-target writer. Local S enables SEARCH;
+     * neither the heartbeat nor a chassis speed command enables the gimbal. */
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    gimbal_cmd_send.navigation_hold_zero = 1u;
-    gimbal_cmd_send.stabilize_camera_yaw = 0u;
-    gimbal_cmd_send.yaw = 0.0f;
-    gimbal_cmd_send.pitch = 0.0f;
+    gimbal_cmd_send.navigation_hold_zero = 0u;
+    int16_t yaw_stick = rc_data[TEMP].rc.rocker_r_;
+    if (yaw_stick > CHASSIS_STICK_DEADBAND || yaw_stick < -CHASSIS_STICK_DEADBAND)
+    {
+        gimbal_cmd_send.scan_manual_override = 1u;
+        gimbal_cmd_send.scan_manual_rate_dps = -(float)yaw_stick / 660.0f * GIMBAL_SCAN_MANUAL_RATE_DPS;
+    }
 }
 #endif
 
@@ -243,8 +247,16 @@ static void ControlTask()
     shoot_cmd_send.load_mode = LOAD_STOP;
     chassis_cmd_send.body_velocity_si = 0u;
     gimbal_cmd_send.navigation_hold_zero = 0u;
+    gimbal_cmd_send.scan_manual_override = 0u;
+    gimbal_cmd_send.scan_manual_rate_dps = 0.0f;
+    gimbal_cmd_send.scan_auto_requested = 0u;
+    gimbal_cmd_send.scan_link_blocked = 0u;
+    gimbal_cmd_send.scan_paused = 0u;
 #ifdef CBOARD_USB_NAVIGATION
     const uint8_t online = RemoteControlIsOnline();
+    gimbal_cmd_send.scan_auto_requested = online && rc_data[TEMP].rc.mode_switch == 2u;
+    gimbal_cmd_send.scan_paused = rc_data[TEMP].rc.pause;
+    gimbal_cmd_send.scan_link_blocked = USBNavigationLinkBlocked();
     const uint8_t nav_switch = online && switch_is_down(rc_data[TEMP].rc.switch_right);
     NavigationAdapterSetRemoteState(online, nav_switch,
         online && switch_is_mid(rc_data[TEMP].rc.switch_right),
@@ -270,12 +282,12 @@ static void ControlTask()
     }
 
 #ifdef CBOARD_USB_NAVIGATION
-    /* One power-on homing gate required by the navigation firmware. The three
-     * axes still use the formal gimbal controllers; only their targets are
-     * forced to calibrated zero. Keep the chassis stopped until all axes are
-     * online and inside the 3-degree window. */
+    /* One power-on homing gate is retained independently of the later control
+     * mode. Stop the chassis and command mechanical zero until all axes are
+     * online and inside the 3-degree window. Once acquired, navigation no
+     * longer continues forcing zero. */
     if (!startup_gimbal_homed && RemoteControlIsOnline() &&
-        switch_is_mid(rc_data[TEMP].rc.switch_right))
+        !switch_is_up(rc_data[TEMP].rc.switch_right))
     {
         if (GimbalNavigationHoldHealthy())
             startup_gimbal_homed = 1u;
@@ -331,6 +343,7 @@ void RobotCMDTask()
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
     gimbal_cmd_send.stabilize_camera_yaw =
+        !gimbal_cmd_send.scan_auto_requested &&
         chassis_cmd_send.chassis_mode != CHASSIS_ZERO_FORCE &&
         (chassis_cmd_send.chassis_mode == CHASSIS_ROTATE || chassis_fetch_data.spin_in_progress);
 
