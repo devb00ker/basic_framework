@@ -14,9 +14,6 @@ static GimbalAimTarget aim_target;
 static GimbalAimTarget control_aim;
 static GimbalScanState scan_state;
 static uint8_t scan_owned_yaw;
-static uint8_t scan_holding_angle;
-static uint8_t scan_chassis_sample_valid;
-static float scan_last_chassis_heading;
 
 typedef enum { PITCH_WAIT_FEEDBACK = 0, PITCH_HOMING, PITCH_ACTIVE, PITCH_HARD_RANGE_FAULT,
                PITCH_HOME_TIMEOUT_FAULT } PitchState;
@@ -376,7 +373,6 @@ static void StopYaw(void)
     small_spin_speed_ff = 0.0f;
     DJIMotorOuterLoop(big_yaw, ANGLE_LOOP);
     scan_owned_yaw = 0u;
-    scan_holding_angle = 0u;
 }
 
 static DJIMotorInstance *InitYaw(CAN_HandleTypeDef *bus, uint8_t id,
@@ -444,16 +440,19 @@ static void BeginYaw(void)
     DJIMotorSetRef(small_yaw, small_zero_total + (yaw_homed ? small_target : 0.0f));
 }
 
-static void CoordinateYaw(float dt, float elapsed_s)
+static void CoordinateYaw(float dt, float elapsed_s, uint8_t scan_input)
 {
     const float big_position = big_yaw->measure.total_angle;
     const float actual_total = big_position + small_position;
-    const float input_step = YawClamp(yaw_cmd.yaw - last_yaw_input,
+    /* Both inputs are ground-heading increments, using the identical IMU hold,
+     * motor PID, feedforward, residual compensation and joint protections. */
+    const float input_step = scan_input ? scan_state.requested_yaw_rate_degps * elapsed_s :
+        YawClamp(yaw_cmd.yaw - last_yaw_input,
                                      -GIMBAL_MANUAL_YAW_RATE_DPS * dt,
                                       GIMBAL_MANUAL_YAW_RATE_DPS * dt);
     last_yaw_input = yaw_cmd.yaw;
     float camera_heading = 0.0f;
-    const uint8_t stabilize = yaw_cmd.stabilize_camera_yaw &&
+    const uint8_t stabilize = (scan_input || yaw_cmd.stabilize_camera_yaw) &&
                               INS_ReadYaw(&camera_heading, CAMERA_YAW_IMU_TIMEOUT_MS);
     const float compensation = CameraYawHoldStep(&camera_yaw_hold, stabilize, camera_heading,
                                                   actual_total, input_step, elapsed_s);
@@ -576,55 +575,32 @@ static void UpdateScanState(uint32_t now, float elapsed_s, uint8_t enabled, int3
     in.aim = aim_target;
     __set_PRIMASK(irq);
     control_aim = in.aim;
-    float heading;
+    float heading = 0.0f;
     const uint8_t imu_ok = INS_ReadYaw(&heading, CAMERA_YAW_IMU_TIMEOUT_MS) && isfinite(heading);
-    if (imu_ok && in.angle_valid) {
-        const float chassis_heading = heading - big_yaw->measure.total_angle - small_position;
-        in.big_world_deg = heading - small_position;
-        if (scan_chassis_sample_valid && elapsed_s > 0.0f && elapsed_s <= 0.02f)
-            in.chassis_rate_dps = (chassis_heading - scan_last_chassis_heading) / elapsed_s;
-        scan_last_chassis_heading = chassis_heading;
-        scan_chassis_sample_valid = 1u;
-    } else
-        scan_chassis_sample_valid = 0u;
-    if (in.auto_requested && in.aim.seen && in.aim.valid &&
-        (uint32_t)(now - in.aim.sample_time_ms) <= GIMBAL_AIM_TIMEOUT_MS &&
-        (!imu_ok || fabsf(in.chassis_rate_dps) > CAMERA_YAW_MAX_SAMPLE_RATE_DPS))
+    in.aim_heading_deg = heading;
+    if ((in.auto_requested || scan_owned_yaw) && !imu_ok)
         in.faults |= GIMBAL_SCAN_FAULT_IMU;
-    /* Seed from measured motion when changing from the remote controller. */
+    /* Ramp a new scan from zero ground-rate demand; never seed it with the
+     * relative motor speed, which can contain counter-rotation of the base. */
     if (!scan_owned_yaw && in.auto_requested && in.ready)
-        scan_state.requested_yaw_rate_degps = big_yaw->measure.speed_aps;
+        scan_state.requested_yaw_rate_degps = 0.0f;
     GimbalScanStep(&scan_state, &in, now, elapsed_s);
 }
 
-static void RunScanYaw(void)
+static void RunScanYaw(float dt, float elapsed_s)
 {
-    if (!scan_owned_yaw) {
-        scan_owned_yaw = 1u;
-        scan_holding_angle = 0u;
-        camera_yaw_hold = (CameraYawHold){0};
-        yaw_manual_moving = 0u;
+    scan_owned_yaw = 1u;
+    CoordinateYaw(dt, elapsed_s, 1u);
+    if (!camera_yaw_hold.tracking)
+    {
+        /* A bad/jumping IMU sample must not silently fall back to joint hold
+         * while an autonomous ground-rate scan is being requested. */
+        scan_state.scan_mode = GIMBAL_SCAN_FAULT;
+        scan_state.fault_mask |= GIMBAL_SCAN_FAULT_IMU | GIMBAL_SCAN_FAULT_REARM;
+        scan_state.fault_latched = 1u;
+        scan_state.state_bits &= (uint16_t)~1u;
+        scan_state.requested_yaw_rate_degps = 0.0f;
     }
-    big_spin_speed_ff = small_spin_speed_ff = 0.0f;
-    last_yaw_input = yaw_cmd.yaw; /* Consume manual cumulative input while this owner is active. */
-    const float rate = scan_state.requested_yaw_rate_degps;
-    if (fabsf(rate) > 0.0001f) {
-        scan_holding_angle = 0u;
-        BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 1u);
-        DJIMotorOuterLoop(big_yaw, SPEED_LOOP);
-        DJIMotorSetRef(big_yaw, rate);
-    } else {
-        if (!scan_holding_angle) big_target = big_yaw->measure.total_angle;
-        scan_holding_angle = 1u;
-        BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 0u);
-        DJIMotorOuterLoop(big_yaw, ANGLE_LOOP);
-        big_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_TRACK_MAX_RATE_DPS;
-        DJIMotorSetRef(big_yaw, big_target);
-    }
-    small_target = 0.0f;
-    total_target = big_yaw->measure.total_angle + small_position;
-    small_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_SMALL_YAW_HOME_MAX_SPEED_DPS;
-    DJIMotorSetRef(small_yaw, small_zero_total);
 }
 
 void GimbalTask(void)
@@ -692,21 +668,18 @@ void GimbalTask(void)
         else if (yaw_cmd.scan_auto_requested ||
                  (scan_owned_yaw && fabsf(scan_state.requested_yaw_rate_degps) > 0.0001f))
         {
-            if (scan_state.scan_mode != GIMBAL_SCAN_FAULT) RunScanYaw();
+            if (scan_state.scan_mode != GIMBAL_SCAN_FAULT) RunScanYaw(dt, elapsed_s);
         }
         else
         {
             if (scan_owned_yaw)
             {
-                DJIMotorOuterLoop(big_yaw, ANGLE_LOOP);
-                big_target = big_yaw->measure.total_angle;
-                total_target = big_target + small_position;
                 last_yaw_input = yaw_cmd.yaw;
-                scan_owned_yaw = scan_holding_angle = 0u;
+                scan_owned_yaw = 0u;
             }
-            CoordinateYaw(dt, elapsed_s);
+            CoordinateYaw(dt, elapsed_s, 0u);
         }
-        if (yaw_cmd.scan_auto_requested && scan_state.scan_mode == GIMBAL_SCAN_FAULT)
+        if ((yaw_cmd.scan_auto_requested || scan_owned_yaw) && scan_state.scan_mode == GIMBAL_SCAN_FAULT)
             StopYaw();
         else
         {
@@ -727,14 +700,14 @@ void GimbalTask(void)
                 (int)((total_target - big_yaw->measure.total_angle - small_position) * 100.0f),
                 (int)(big_yaw->measure.speed_aps * 100.0f), (int)(small_yaw->measure.speed_aps * 100.0f),
                 (int)yaw_manual_moving);
-        if (yaw_cmd.stabilize_camera_yaw)
+        if (yaw_cmd.stabilize_camera_yaw || scan_owned_yaw)
             LOGINFO("[camera-yaw] tracking=%d ff_cdps=%d heading_cdeg=%d target_cdeg=%d error_cdeg=%d small_ff_cdps=%d big_ff_cdps=%d",
                     (int)camera_yaw_hold.tracking, (int)(camera_yaw_hold.speed_feedforward_dps * 100.0f),
                     (int)(yaw_imu->YawTotalAngle * 100.0f),
                     (int)(camera_yaw_hold.heading_target_deg * 100.0f),
                     (int)(camera_yaw_hold.heading_error_deg * 100.0f), (int)(small_spin_speed_ff * 100.0f),
                     (int)(big_spin_speed_ff * 100.0f));
-        if (yaw_cmd.stabilize_camera_yaw)
+        if (yaw_cmd.stabilize_camera_yaw || scan_owned_yaw)
             LOGINFO("[big-yaw-speed] ref_cdps=%d actual_cdps=%d error_cdps=%d out=%d iout=%d ki=%d feedback_current=%d temp=%u",
                     (int)(big_yaw->motor_controller.speed_PID.Ref * 100.0f),
                     (int)(big_yaw->measure.speed_aps * 100.0f),

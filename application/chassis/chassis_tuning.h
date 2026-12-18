@@ -21,6 +21,11 @@
 #define CHASSIS_NAV_MIN_SPEED_MPS             0.4f  /* Nonzero translation magnitude; zero remains STOP. */
 /* Current remote full stick: 20 * 10 * 660 * 2*pi / (60 * 19 * 1000). */
 #define CHASSIS_NAV_MAX_SPEED_MPS       0.7275267f
+/* Remote nominal spin: 31667 * MAX_SCALE * (pi/180) * 2*pi*sqrt(2)/(60*19).
+ * Match rotor RPM targets across legacy remote and navigation SI kinematics. */
+#define CHASSIS_NAV_MAX_YAW_RATE_RADPS \
+    (31667.0f * CHASSIS_CAMERA_SPIN_MAX_SCALE * 0.01745329252f * \
+     6.28318530718f * 1.41421356237f / (60.0f * 19.0f))
 #ifdef CBOARD_USB_NAVIGATION
 #define CHASSIS_NAV_WHEEL_MAX_RPM CHASSIS_WHEEL_MAX_RPM /* Same rotor RPM cap as remote. */
 #endif
