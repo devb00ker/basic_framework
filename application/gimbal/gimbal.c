@@ -14,6 +14,8 @@ static GimbalAimTarget aim_target;
 static GimbalAimTarget control_aim;
 static GimbalScanState scan_state;
 static uint8_t scan_owned_yaw;
+static uint8_t scan_imu_sample_valid;
+static float scan_last_imu_heading, scan_last_joint_heading;
 
 typedef enum { PITCH_WAIT_FEEDBACK = 0, PITCH_HOMING, PITCH_ACTIVE, PITCH_HARD_RANGE_FAULT,
                PITCH_HOME_TIMEOUT_FAULT } PitchState;
@@ -306,7 +308,7 @@ static uint8_t big_angle_fault;
 static uint8_t big_sample_seen;
 static uint16_t big_last_ecd;
 static uint16_t big_reference_epoch = 1u;
-static uint32_t big_last_sample_ms, big_valid_since_ms;
+static uint32_t big_last_sample_ms;
 
 static float YawClamp(float x, float lo, float hi)
 {
@@ -334,11 +336,10 @@ static uint8_t YawOnline(DJIMotorInstance *m)
         (uint32_t)(HAL_GetTick() - m->last_feedback_ms) <= GIMBAL_SCAN_FEEDBACK_TIMEOUT_MS);
 }
 
-static void CheckBigYawContinuity(uint32_t now)
+static void CheckBigYawContinuity(void)
 {
     if (!YawOnline(big_yaw)) {
         big_sample_seen = 0u;
-        big_valid_since_ms = now;
         return;
     }
     const uint32_t tick = big_yaw->last_feedback_ms;
@@ -351,16 +352,22 @@ static void CheckBigYawContinuity(uint32_t now)
         if (motion > allowed) {
             if (!big_angle_fault && ++big_reference_epoch == 0u) big_reference_epoch = 1u;
             big_angle_fault = 1u;
-            big_valid_since_ms = now;
         }
-    } else
-        big_valid_since_ms = now;
+    }
     big_sample_seen = 1u;
     big_last_ecd = big_yaw->measure.ecd;
     big_last_sample_ms = tick;
-    if (big_angle_fault && !yaw_cmd.scan_auto_requested &&
-        (uint32_t)(now - big_valid_since_ms) >= 100u)
-        big_angle_fault = 0u;
+    /* A true encoder reference jump cannot be recalibrated from stable ECD
+     * alone. Keep invalid until a verified mechanical recalibration/reset;
+     * ordinary CAN outages with an unchanged absolute reference auto-recover. */
+}
+
+static void ClearYawPID(DJIMotorInstance *motor)
+{
+    PIDInstance *p=&motor->motor_controller.speed_PID;
+    p->Iout=p->ITerm=p->Last_ITerm=p->Output=p->Last_Output=p->Last_Err=p->Last_Dout=0.0f;
+    p=&motor->motor_controller.angle_PID;
+    p->Iout=p->ITerm=p->Last_ITerm=p->Output=p->Last_Output=p->Last_Err=p->Last_Dout=0.0f;
 }
 
 static void StopYaw(void)
@@ -373,6 +380,8 @@ static void StopYaw(void)
     small_spin_speed_ff = 0.0f;
     DJIMotorOuterLoop(big_yaw, ANGLE_LOOP);
     scan_owned_yaw = 0u;
+    ClearYawPID(big_yaw);
+    ClearYawPID(small_yaw);
 }
 
 static DJIMotorInstance *InitYaw(CAN_HandleTypeDef *bus, uint8_t id,
@@ -559,6 +568,7 @@ static void UpdateScanState(uint32_t now, float elapsed_s, uint8_t enabled, int3
     in.manual_override = yaw_cmd.scan_manual_override;
     in.manual_rate_dps = yaw_cmd.scan_manual_rate_dps;
     in.link_blocked = yaw_cmd.scan_link_blocked;
+    in.stop_requested = yaw_cmd.scan_stop_requested;
     in.ready = yaw_state == YAW_ACTIVE && pitch_state == PITCH_ACTIVE && !yaw_cmd.navigation_hold_zero;
     in.angle_valid = YawOnline(big_yaw) && !big_angle_fault;
     if (big_angle_fault) in.faults |= GIMBAL_SCAN_FAULT_YAW_FEEDBACK;
@@ -580,6 +590,18 @@ static void UpdateScanState(uint32_t now, float elapsed_s, uint8_t enabled, int3
     in.aim_heading_deg = heading;
     if ((in.auto_requested || scan_owned_yaw) && !imu_ok)
         in.faults |= GIMBAL_SCAN_FAULT_IMU;
+    const float joint_heading=big_yaw->measure.total_angle+small_position;
+    if (imu_ok && in.angle_valid && elapsed_s>0.0f && elapsed_s<=0.02f) {
+        if (scan_imu_sample_valid && (in.auto_requested || scan_owned_yaw)) {
+            const float chassis_delta=heading-scan_last_imu_heading-
+                                      (joint_heading-scan_last_joint_heading);
+            if (fabsf(chassis_delta/elapsed_s)>CAMERA_YAW_MAX_SAMPLE_RATE_DPS)
+                in.faults|=GIMBAL_SCAN_FAULT_IMU;
+        }
+        scan_last_imu_heading=heading;
+        scan_last_joint_heading=joint_heading;
+        scan_imu_sample_valid=1u;
+    } else scan_imu_sample_valid=0u;
     /* Ramp a new scan from zero ground-rate demand; never seed it with the
      * relative motor speed, which can contain counter-rotation of the base. */
     if (!scan_owned_yaw && in.auto_requested && in.ready)
@@ -598,6 +620,7 @@ static void RunScanYaw(float dt, float elapsed_s)
         scan_state.scan_mode = GIMBAL_SCAN_FAULT;
         scan_state.fault_mask |= GIMBAL_SCAN_FAULT_IMU | GIMBAL_SCAN_FAULT_REARM;
         scan_state.fault_latched = 1u;
+        scan_state.recovery_timing = 0u;
         scan_state.state_bits &= (uint16_t)~1u;
         scan_state.requested_yaw_rate_degps = 0.0f;
     }
@@ -614,7 +637,7 @@ void GimbalTask(void)
     small_position = delta * GIMBAL_ENCODER_DEG_PER_COUNT;
     const uint8_t online = YawOnline(big_yaw) && YawOnline(small_yaw);
     const uint8_t active = yaw_cmd.gimbal_mode == GIMBAL_GYRO_MODE || yaw_cmd.gimbal_mode == GIMBAL_AIM_MODE;
-    CheckBigYawContinuity(now);
+    CheckBigYawContinuity();
     UpdateScanState(now, elapsed_s, active, delta);
     if (!online || !active)
     {
@@ -668,7 +691,10 @@ void GimbalTask(void)
         else if (yaw_cmd.scan_auto_requested ||
                  (scan_owned_yaw && fabsf(scan_state.requested_yaw_rate_degps) > 0.0001f))
         {
-            if (scan_state.scan_mode != GIMBAL_SCAN_FAULT) RunScanYaw(dt, elapsed_s);
+            if (scan_state.scan_mode != GIMBAL_SCAN_FAULT) {
+                if (!scan_owned_yaw) BeginYaw(); /* Rebase, never resume a stale angle target. */
+                RunScanYaw(dt, elapsed_s);
+            }
         }
         else
         {
@@ -773,6 +799,10 @@ uint8_t GimbalNavigationHoldHealthy(void)
     nav_diag.pitch_state = (uint8_t)pitch_state;
     nav_diag.big_yaw_angle_valid = big_online && !big_angle_fault;
     nav_diag.reference_epoch = big_reference_epoch;
+    float diagnostic_heading=0.0f;
+    nav_diag.imu_valid=INS_ReadYaw(&diagnostic_heading,CAMERA_YAW_IMU_TIMEOUT_MS) &&
+                       isfinite(diagnostic_heading) && !(scan_state.fault_mask&GIMBAL_SCAN_FAULT_IMU);
+    nav_diag.scan_recovering=scan_state.fault_latched;
 
     if (!commanded)
     {

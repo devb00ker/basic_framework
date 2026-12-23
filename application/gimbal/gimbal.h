@@ -30,6 +30,8 @@ typedef struct
     uint8_t pitch_state;
     uint8_t big_yaw_angle_valid;
     uint16_t reference_epoch;
+    uint8_t imu_valid;
+    uint8_t scan_recovering;
 } GimbalNavigationDiagnostics;
 
 /**

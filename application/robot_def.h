@@ -29,7 +29,7 @@
 
 /* 机器人重要参数定义,注意根据不同机器人进行修改,浮点数需要以.0或f结尾,无符号以u结尾 */
 // 云台参数
-#define YAW_CHASSIS_ALIGN_ECD 2005  // 2026-12-01: muzzle aligned to chassis front at big2022/small2454-2455, small zero2472.
+#define YAW_CHASSIS_ALIGN_ECD 3420  // 2026-12-18: big yaw remounted; user-confirmed chassis-forward mechanical zero.
 #define YAW_ECD_GREATER_THAN_4096 0 // ALIGN_ECD值是否大于4096,是为1,否为0;用于计算云台偏转角度
 #define PITCH_HORIZON_ECD 2145      // 2026-12-01 最新水平样本2144–2145，GM6020 ID6
 #define PITCH_MAX_ANGLE 30           // 云台竖直方向最大角度 (注意反馈如果是陀螺仪，则填写陀螺仪的角度)
@@ -175,6 +175,7 @@ typedef struct
     uint8_t scan_manual_override;
     uint8_t scan_link_blocked;
     uint8_t scan_paused;
+    uint8_t scan_stop_requested;
     float scan_manual_rate_dps;
 } Gimbal_Ctrl_Cmd_s;
 

@@ -13,5 +13,6 @@ void RobotCMDInit();
  * 
  */
 void RobotCMDTask();
+void RobotCMDRefreshNavigationCommand(void);
 
 #endif // !ROBOT_CMD_H

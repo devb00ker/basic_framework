@@ -103,7 +103,7 @@ static void RemoteControlSet()
     gimbal_cmd_send.navigation_hold_zero = 0u;
     chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    shoot_cmd_send.shoot_rate = 25.0f;
+    shoot_cmd_send.shoot_rate = 15.0f;
     // Hold the left custom button to spin the wheels; the trigger alone cannot feed.
     if (rc_data[TEMP].rc.custom_button_left)
     {
@@ -252,11 +252,14 @@ static void ControlTask()
     gimbal_cmd_send.scan_auto_requested = 0u;
     gimbal_cmd_send.scan_link_blocked = 0u;
     gimbal_cmd_send.scan_paused = 0u;
+    gimbal_cmd_send.scan_stop_requested = 0u;
 #ifdef CBOARD_USB_NAVIGATION
     const uint8_t online = RemoteControlIsOnline();
-    gimbal_cmd_send.scan_auto_requested = online && rc_data[TEMP].rc.mode_switch == 2u;
+    gimbal_cmd_send.scan_auto_requested = (online && rc_data[TEMP].rc.mode_switch == 2u) ||
+                                        (!online && g_usb_navigation.match_session);
     gimbal_cmd_send.scan_paused = rc_data[TEMP].rc.pause;
     gimbal_cmd_send.scan_link_blocked = USBNavigationLinkBlocked();
+    gimbal_cmd_send.scan_stop_requested = USBNavigationScanHoldRequested();
     const uint8_t nav_switch = online && switch_is_down(rc_data[TEMP].rc.switch_right);
     NavigationAdapterSetRemoteState(online, nav_switch,
         online && switch_is_mid(rc_data[TEMP].rc.switch_right),
@@ -348,4 +351,29 @@ void RobotCMDTask()
         (chassis_cmd_send.chassis_mode == CHASSIS_ROTATE || chassis_fetch_data.spin_in_progress);
 
     PublishMessageTask();
+}
+
+void RobotCMDRefreshNavigationCommand(void)
+{
+#ifdef CBOARD_USB_NAVIGATION
+    /* USB parsing/watchdogs run after command input sampling in the same robot
+     * task. Republish the CURRENT result before ChassisTask consumes it. */
+    if (chassis_cmd_send.chassis_mode==CHASSIS_NAVIGATION) {
+        uint8_t active;
+        NavigationAdapterGetCommand(&chassis_cmd_send.vx,&chassis_cmd_send.vy,
+                                    &chassis_cmd_send.wz,&active);
+        if (!active) {
+            chassis_cmd_send.chassis_mode=CHASSIS_ZERO_FORCE;
+            chassis_cmd_send.vx=chassis_cmd_send.vy=chassis_cmd_send.wz=0.0f;
+        }
+    }
+    if (g_usb_navigation.session_exit_event) {
+        chassis_cmd_send.chassis_mode=CHASSIS_ZERO_FORCE;
+        chassis_cmd_send.vx=chassis_cmd_send.vy=chassis_cmd_send.wz=0.0f;
+    }
+    gimbal_cmd_send.scan_link_blocked=USBNavigationLinkBlocked();
+    gimbal_cmd_send.scan_stop_requested=USBNavigationScanHoldRequested();
+    PubPushMessage(chassis_cmd_pub,&chassis_cmd_send);
+    PubPushMessage(gimbal_cmd_pub,&gimbal_cmd_send);
+#endif
 }

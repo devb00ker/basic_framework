@@ -1,0 +1,85 @@
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+
+#include "chassis_math.h"
+
+static void near(float actual, float expected)
+{
+    assert(isfinite(actual));
+    assert(fabsf(actual - expected) < 0.0001f);
+}
+
+static void expect4(const float wheel[4], float lf, float rf, float lb, float rb)
+{
+    near(wheel[0], lf);
+    near(wheel[1], rf);
+    near(wheel[2], lb);
+    near(wheel[3], rb);
+}
+
+int main(void)
+{
+    float wheel[4];
+
+    /* Standard Jetson body frame, order ID1/ID2/ID4/ID3. */
+    ChassisOmniTranslation(1.0f, 0.0f, 1.0f, wheel);
+    expect4(wheel, -1.0f, -1.0f, 1.0f, 1.0f);   /* forward */
+
+    ChassisOmniTranslation(0.0f, 1.0f, 1.0f, wheel);
+    expect4(wheel, 1.0f, -1.0f, 1.0f, -1.0f);   /* left */
+
+    /* Proven remote forward is legacy_x=0, legacy_y=-1. */
+    const float legacy_x = 0.0f, legacy_y = -1.0f;
+    ChassisOmniTranslation(-legacy_y, -legacy_x, 1.0f, wheel);
+    expect4(wheel, -1.0f, -1.0f, 1.0f, 1.0f);
+
+    const float arm[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    ChassisOmniRotation(1.0f, arm, 1.0f, wheel);
+    expect4(wheel, 1.0f, -1.0f, -1.0f, 1.0f);    /* CCW spin */
+
+    /* Current remote full stick converted from rotor RPM to body m/s. */
+    const float pi=3.14159265358979323846f;
+    const float remote_max=132000.0f*2.0f*pi/(60.0f*19.0f*1000.0f);
+    near(CHASSIS_NAV_MAX_SPEED_MPS,remote_max);
+    near(CHASSIS_NAV_WHEEL_MAX_RPM,CHASSIS_WHEEL_MAX_RPM);
+    float x=0, y=0;
+    ChassisNavigationTranslation(&x,&y);
+    near(x,0); near(y,0);
+    x=-0.03f; y=0.04f;
+    ChassisNavigationTranslation(&x,&y);
+    near(x,-0.24f); near(y,0.32f);
+    // Raised wheel cap must actually allow max navigation in every direction,
+    // including the remote-equivalent maximum angular rate.
+    const float projection=60.0f*19.0f/(2*pi*0.0775f*sqrtf(2));
+    const float arm_m[4]={0.4145f,0.4145f,0.4145f,0.4145f};
+    float remote_spin[4],nav_spin[4];
+    const float legacy_arm[4]={414.5f*pi/180,414.5f*pi/180,414.5f*pi/180,414.5f*pi/180};
+    ChassisOmniRotation(31667.0f*CHASSIS_CAMERA_SPIN_MAX_SCALE,legacy_arm,1.0f/77.5f,remote_spin);
+    ChassisOmniRotation(CHASSIS_NAV_MAX_YAW_RATE_RADPS,arm_m,projection,nav_spin);
+    for (unsigned i=0;i<4;++i) assert(fabsf(remote_spin[i]-nav_spin[i])<0.001f);
+    near(CHASSIS_NAV_MAX_YAW_RATE_RADPS,3.0155903f);
+    for (unsigned angle=0;angle<360;++angle) {
+        const float rad=angle*pi/180.0f;
+        for (int speed_case=0;speed_case<3;++speed_case) {
+            const float input_speed=speed_case==0 ? 0.01f : speed_case==1 ? remote_max : 2;
+            x=input_speed*cosf(rad); y=input_speed*sinf(rad);
+            ChassisNavigationTranslation(&x,&y);
+            const float expected=speed_case==0 ? 0.4f : CHASSIS_NAV_MAX_SPEED_MPS;
+            near(hypotf(x,y),expected);
+            near(x/expected,cosf(rad)); near(y/expected,sinf(rad));
+            for (int spin_sign=-1;spin_sign<=1;++spin_sign) {
+                float t[4],r[4],scale;
+                ChassisOmniTranslation(x,y,projection,t);
+                ChassisOmniRotation(spin_sign*CHASSIS_NAV_MAX_YAW_RATE_RADPS,arm_m,projection,r);
+                near(ChassisMixWheels(t,r,CHASSIS_NAV_WHEEL_MAX_RPM,
+                                     CHASSIS_SPIN_TRANSLATION_SHARE,wheel,&scale),1);
+                near(scale,1);
+                for (unsigned i=0;i<4;++i) assert(fabsf(wheel[i])<=CHASSIS_NAV_WHEEL_MAX_RPM);
+            }
+        }
+    }
+
+    puts("chassis omni signs and navigation speed bounds/wheel headroom: PASS");
+    return 0;
+}

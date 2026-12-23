@@ -53,6 +53,7 @@ void RobotTask()
     /* RobotCMDTask samples the physical VT03 switch first, so the USB
      * authorization flag cannot report the previous switch position. */
     NavigationAdapterTask();
+    RobotCMDRefreshNavigationCommand();
 #endif
     ShootTask();
     ChassisTask();
