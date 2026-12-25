@@ -20,14 +20,14 @@ int main(void)
 {
     GimbalScanState s = {0};
     GimbalScanInput in = {.enabled=1, .auto_requested=1, .ready=1, .angle_valid=1};
-    for (uint32_t n=0; n<1100; n+=5) step(&s, &in, n);
+    for (uint32_t n=0; n<1400; n+=5) step(&s, &in, n);
     assert(s.scan_mode == GIMBAL_SCAN_SEARCH && (s.state_bits & 1));
-    near(s.requested_yaw_rate_degps, 90);
+    near(s.requested_yaw_rate_degps, 120);
     // SEARCH remains continuous across many revolutions of world heading.
-    for (uint32_t n=1100; n<10000; n+=5) {
+    for (uint32_t n=1400; n<10000; n+=5) {
         in.aim_heading_deg = (float)n;
         step(&s, &in, n);
-        near(s.requested_yaw_rate_degps, 90);
+        near(s.requested_yaw_rate_degps, 120);
     }
     in.aim_heading_deg = 179;
     in.aim = (GimbalAimTarget){.seen=1, .valid=1, .sample_time_ms=10000,

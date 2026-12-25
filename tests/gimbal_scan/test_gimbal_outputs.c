@@ -113,13 +113,23 @@ int main(void)
                 start_camera=imu.YawTotalAngle;
             }
         }
-        assert(fabsf((chassis_heading+big_yaw->measure.total_angle-start_big)/5.0f-90)<1.0f);
-        assert(fabsf((imu.YawTotalAngle-start_camera)/5.0f-90)<1.0f);
-        assert(fabsf(small_position)<3.0f);
+        assert(fabsf((chassis_heading+big_yaw->measure.total_angle-start_big)/5.0f-120)<1.0f);
+        assert(fabsf((imu.YawTotalAngle-start_camera)/5.0f-120)<1.0f);
+        const float needed_relative_rate=120.0f-chassis_rates[scenario];
+        const float ff_budget=GIMBAL_BIG_YAW_MAX_SPEED_DPS-CAMERA_YAW_CORRECTION_RESERVE_DPS;
+        if (needed_relative_rate>ff_budget) {
+            /* At maximum opposite chassis spin, the existing angle loop supplies
+             * the part beyond the feedforward budget. A finite joint offset is
+             * expected; ground rate, heading and real travel limits still hold. */
+            const float expected_offset=(needed_relative_rate-ff_budget)/GIMBAL_BIG_YAW_ANGLE_KP;
+            assert(fabsf(small_position-expected_offset)<0.5f);
+            assert(fabsf(camera_yaw_hold.heading_error_deg)<1.0f);
+            assert(small_position>soft_min && small_position<soft_max);
+        } else assert(fabsf(small_position)<3.0f);
     }
     assert(big_yaw->measure.total_angle>720);
     assert(big_reference_epoch==1 && !big_angle_fault);
-    assert(fabsf(scan_state.requested_yaw_rate_degps-90)<0.001f);
+    assert(fabsf(scan_state.requested_yaw_rate_degps-120)<0.001f);
     assert(big_yaw->motor_settings.outer_loop_type==ANGLE_LOOP);
     command.scan_manual_override=1; command.scan_manual_rate_dps=-15;
     const float old=scan_state.requested_yaw_rate_degps;

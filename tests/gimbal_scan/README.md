@@ -14,7 +14,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/gimbal_scan/run.ps1
 |test_command_refresh.c|包含正式 robot_cmd.c，验证 USB 门控变化在同一机器人周期刷新到发布消息；故障零速、当前新目标、STOP、在线切档，以及离线保留会话同时紧急失能|
 |test_gimbal_scan.c|正式仲裁器；地面连续巡扫、90°/s² 斜坡、人工优先、锁敌新鲜度、HOLD 滞回、Pause、故障恢复等待、明确 STOP 立即零请求、时钟回绕和原 22 字节打包|
 |test_usb_scan.c|正式 USB 解析/CRC/发送调度、适配器与恢复状态机；物理反馈故障 2000 ms、健康不足 1 秒不执行、新握手、真实 USB 未配置与 deinit、原心跳/指令超时、Pause、遥控未知/重连非 S、抖动、STOP、速度边界、真实角度字段与 epoch、0x8006 全帧和发送缓冲区 BUSY|
-|test_gimbal_outputs.c|正式 GimbalTask 与实际电机配置/消息结构；理想角度环和前馈模型下，底盘 ±172.7806°/s 时地面巡扫 90°/s，HOLD、TRACK；S 档 IMU 断流/异常、pitch CAN 超时、链路故障后的连续健康恢复、PID 清理与零速重建；Pause、永久参考跳变/硬故障保持停止、冷启动 CAN 延迟不阻断真实回零状态机|
+|test_gimbal_outputs.c|正式 GimbalTask 与实际电机配置/消息结构；理想角度环和前馈模型下，底盘 ±172.7806°/s 时地面巡扫 120°/s（3 秒一圈；最大反向底盘转速时允许预算决定的约 6.55° 小 yaw 补偿偏角），HOLD、TRACK；S 档 IMU 断流/异常、pitch CAN 超时、链路故障后的连续健康恢复、PID 清理与零速重建；Pause、永久参考跳变/硬故障保持停止、冷启动 CAN 延迟不阻断真实回零状态机|
 |已有小陀螺回归|遥控跟随/旋转行为|
 |已有大 yaw PI 回归|正式大 yaw 速度 PI 行为|
 |已有全向轮回归|导航/遥控符号、360 方向速度处理、最大平移叠加最大正负旋转的轮速预算|

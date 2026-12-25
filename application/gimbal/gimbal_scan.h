@@ -5,7 +5,7 @@
 
 /* Operator confirmed a slip ring and unlimited big-yaw rotation on 2026-12-16.
  * Initial commissioning values, not measured/accepted mechanical limits. */
-#define GIMBAL_SEARCH_RATE_DPS 90.0f /* Ground-frame yaw rate, shared remote stabilization. */
+#define GIMBAL_SEARCH_RATE_DPS 120.0f /* Ground-frame yaw rate: one revolution per 3 seconds. */
 #define GIMBAL_SCAN_MANUAL_RATE_DPS 15.0f
 #define GIMBAL_SCAN_ACCEL_DPS2 90.0f
 #define GIMBAL_TRACK_MAX_RATE_DPS 90.0f

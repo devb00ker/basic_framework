@@ -2,6 +2,13 @@
 
 本文件用于记录 `basic_framework` 的每次功能修改。以后修改源码时，应在本文件顶部追加日期、目的、涉及文件、行为变化和验证结果；不得只修改代码而不更新记录。
 
+## 2026-12-18：导航未锁敌大 yaw 地面巡扫改为 3 秒一圈
+
+- 按用户要求将 `application/gimbal/gimbal_scan.h` 的 `GIMBAL_SEARCH_RATE_DPS` 从 90.0f 改为 120.0f（360°/3 s），仅改变未锁敌 SEARCH 地面巡扫目标。继续复用遥控小陀螺共享自稳逻辑，普通加减速度保持 90°/s²，静止起步约 1.33 秒达到目标；TRACK 上限仍为 90°/s，人工接管上限仍为 15°/s。3 秒一圈指稳定目标速度，不包含启动斜坡。
+- 更新 `test_gimbal_scan.c` 的 SEARCH 速度预期与达到目标的时间窗口，更新 `test_gimbal_outputs.c` 正反底盘旋转下的地面速度预期。首次模型回归在最大反向底盘转速时因旧“小 yaw 始终小于 3°”预期失败；查明此时大 yaw 需约 292.78°/s，超过原 260°/s 前馈预算但仍低于 300°/s 总预算，小 yaw 会保留约 (292.78−260)/5=6.55° 偏角。本次不改变正式控制器限幅，测试按既有角度环预算验证该预期偏角、真实软限位内和地面航向误差小于 1°，其他工况仍要求小 yaw 小于 3°，地面速度误差仍要求小于 1°/s。
+- 同步工程 `application/navigation/USB_NAVIGATION_PROTOCOL.md` 的巡扫速度/起步时间/正反底盘补偿示例及测试 README。本条为新参数当前记录，历史桌面文档中的 90°/s 和旧固件哈希为此前快照。
+- 验证：CLion 2026.3.2 自带 CMake/Ninja 正式编译链接通过；该版本自带 MinGW 八组主机回归全部通过，测试 EXE 输出到工程构建目录。FLASH 120244 B、RAM 80584 B；原 newlib 裸机链接警告保留。ELF SHA256 `D817A77503253A505EFE6BC7F5E42BD511223495ECC3862E58CEF72EA95EB715`，BIN SHA256 `D4C3D467D6E8F02BB5F4A6CF8AE72B6BC1DA247CABC43D96B2F4930AE4119880`。未烧录、未验证实车转速/负载与瞬态跟随效果。
+
 ## 2026-12-18：大 yaw 电机重新安装后机械零位由 2005 更新为 3420
 
 - 用户已对齐车头机械零位，并报告连续 5 次有效 CAN 采样为 3420、转速 0；据此修改 `application/robot_def.h` 的 `YAW_CHASSIS_ALIGN_ECD=3420` 和 `application/navigation/navigation_adapter.c` 的 `BIG_YAW_ZERO_ECD=3420u`，同步上电回零、回零健康误差、合成航向和 0x8003 相对角参考。
