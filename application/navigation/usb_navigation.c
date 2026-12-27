@@ -844,11 +844,11 @@ void USBNavigation_Init(void)
     tx_in_flight_msg_id = 0u;
     last_robot_loop_start_us = 0u;
     memset((void *)&g_usb_navigation, 0, sizeof(g_usb_navigation));
-    g_usb_navigation.firmware_build_id = 0x20261218u;
+    g_usb_navigation.firmware_build_id = 0x20261226u;
     feedback_seq = 0u;
     gimbal_feedback_seq = 0u;
     ack_seq = 0u;
-    g_usb_navigation.diagnostic_revision = 7u;
+    g_usb_navigation.diagnostic_revision = 9u;
     recovery=(NavigationRecoveryState){.nav_switch=2u};
     nav_seen=0u;
     recovery_seq=0u;

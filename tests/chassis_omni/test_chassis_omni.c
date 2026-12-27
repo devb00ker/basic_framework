@@ -40,15 +40,16 @@ int main(void)
 
     /* Current remote full stick converted from rotor RPM to body m/s. */
     const float pi=3.14159265358979323846f;
-    const float remote_max=132000.0f*2.0f*pi/(60.0f*19.0f*1000.0f);
+    const float remote_max=198000.0f*2.0f*pi/(60.0f*19.0f*1000.0f);
     near(CHASSIS_NAV_MAX_SPEED_MPS,remote_max);
+    near(remote_max,0.7275267f*1.5f);
     near(CHASSIS_NAV_WHEEL_MAX_RPM,CHASSIS_WHEEL_MAX_RPM);
     float x=0, y=0;
     ChassisNavigationTranslation(&x,&y);
     near(x,0); near(y,0);
     x=-0.03f; y=0.04f;
     ChassisNavigationTranslation(&x,&y);
-    near(x,-0.24f); near(y,0.32f);
+    near(x,-0.12f); near(y,0.16f);
     // Raised wheel cap must actually allow max navigation in every direction,
     // including the remote-equivalent maximum angular rate.
     const float projection=60.0f*19.0f/(2*pi*0.0775f*sqrtf(2));
@@ -65,7 +66,7 @@ int main(void)
             const float input_speed=speed_case==0 ? 0.01f : speed_case==1 ? remote_max : 2;
             x=input_speed*cosf(rad); y=input_speed*sinf(rad);
             ChassisNavigationTranslation(&x,&y);
-            const float expected=speed_case==0 ? 0.4f : CHASSIS_NAV_MAX_SPEED_MPS;
+            const float expected=speed_case==0 ? 0.2f : CHASSIS_NAV_MAX_SPEED_MPS;
             near(hypotf(x,y),expected);
             near(x/expected,cosf(rad)); near(y/expected,sinf(rad));
             for (int spin_sign=-1;spin_sign<=1;++spin_sign) {
@@ -80,6 +81,29 @@ int main(void)
         }
     }
 
-    puts("chassis omni signs and navigation speed bounds/wheel headroom: PASS");
+    float peak=0;
+    for (unsigned angle=0;angle<360;++angle) {
+        const float a=(float)angle*pi/180;
+        for (unsigned sample=0;sample<3;++sample) {
+            const float magnitude=sample==0 ? 1.0f : sample==1 ? 99000.0f : 400000.0f;
+            x=magnitude*cosf(a);y=magnitude*sinf(a);
+            ChassisRemoteTranslation(&x,&y);
+            const float wanted=sample==0 ? 0.2f : sample==1 ?
+                99000.0f/CHASSIS_REMOTE_UNITS_PER_MPS : remote_max;
+            assert(fabsf(hypotf(x,y)/CHASSIS_REMOTE_UNITS_PER_MPS-wanted)<0.00001f);
+            assert(fabsf(x/hypotf(x,y)-cosf(a))<0.00001f);
+            assert(fabsf(y/hypotf(x,y)-sinf(a))<0.00001f);
+        }
+        float t[4],r[4],scale;
+        ChassisOmniTranslation(remote_max*cosf(a),remote_max*sinf(a),projection,t);
+        ChassisOmniRotation(CHASSIS_NAV_MAX_YAW_RATE_RADPS,arm_m,projection,r);
+        for (unsigned i=0;i<4;++i) peak=fmaxf(peak,fabsf(t[i]+r[i]));
+        near(ChassisMixWheels(t,r,CHASSIS_WHEEL_MAX_RPM,CHASSIS_SPIN_TRANSLATION_SHARE,wheel,&scale),1);
+        near(scale,1);
+    }
+    assert(peak>4624 && peak<4624.1f && peak<CHASSIS_WHEEL_MAX_RPM);
+    x=y=0;ChassisRemoteTranslation(&x,&y);near(x,0);near(y,0);
+
+    printf("PASS: remote/navigation 0.2m/s floor, 1.5x max, all directions mixed spin; required peak=%.3frpm, cap=%.0frpm.\n",peak,CHASSIS_WHEEL_MAX_RPM);
     return 0;
 }

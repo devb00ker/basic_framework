@@ -67,6 +67,20 @@ int main(void)
     assert(published_chassis.chassis_mode==CHASSIS_ZERO_FORCE && published_chassis.vx==0);
     g_usb_navigation.session_exit_event=0;RobotCMDTask();
     assert(published_chassis.chassis_mode==CHASSIS_FOLLOW_GIMBAL_YAW);
+    assert(fabsf(published_chassis.vx-198000.0f)<0.1f);
+    for (unsigned spin=0;spin<2;++spin) {
+        remote[0].rc.dial=spin ? 500 : 0;
+        const int16_t stick_samples[][2]={{0,0},{10,-10},{11,0},{-11,11},{0,-11},{660,660},{-660,0}};
+        for (unsigned i=0;i<sizeof(stick_samples)/sizeof(stick_samples[0]);++i) {
+            remote[0].rc.rocker_l_=stick_samples[i][0];
+            remote[0].rc.rocker_l1=stick_samples[i][1];
+            RobotCMDTask();
+            const float target=hypotf(published_chassis.vx,published_chassis.vy)/CHASSIS_REMOTE_UNITS_PER_MPS;
+            const float wanted=i<2 ? 0.0f : i<5 ? 0.2f : CHASSIS_NAV_MAX_SPEED_MPS;
+            assert(fabsf(target-wanted)<0.00001f);
+            assert(published_chassis.chassis_mode==(spin ? CHASSIS_ROTATE : CHASSIS_FOLLOW_GIMBAL_YAW));
+        }
+    }
     // Offline RC retains the session request for the gimbal's recovery timer,
     // but EmergencyHandler still disables all outputs.
     remote_online=0;g_usb_navigation.match_session=1;

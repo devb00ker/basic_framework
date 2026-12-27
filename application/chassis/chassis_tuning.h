@@ -3,7 +3,7 @@
 
 /* Sentinel第一阶段：保持旧指令比例和PID，尚不是m/s、deg/s接口。 */
 #define CHASSIS_INPUT_MAX                 330000.0f
-#define CHASSIS_INPUT_ACCEL               220000.0f  /* 约0.6s到手柄满杆 */
+#define CHASSIS_INPUT_ACCEL               220000.0f  /* 约0.9s到当前手柄满杆；保留既有数值斜率 */
 #define CHASSIS_INPUT_DECEL               440000.0f
 #define CHASSIS_SPIN_SLEW                  39584.0f  /* 约0.8s到现有自旋目标 */
 #define CHASSIS_CAMERA_SPIN_ACCEL_SLEW     11000.0f  /* About 2 s from rest to the 70% nominal command. */
@@ -17,10 +17,16 @@
 #define CHASSIS_CAMERA_SPIN_RECOVERY_S        1.00f
 #define CHASSIS_CAMERA_SPIN_RECOVERY_LOAD     0.98f
 #define CHASSIS_CAMERA_SPIN_SEVERE_LOAD       1.50f
-#define CHASSIS_WHEEL_MAX_RPM               4500.0f  /* 正式遥控/小陀螺轮速上限 */
-#define CHASSIS_NAV_MIN_SPEED_MPS             0.4f  /* Nonzero translation magnitude; zero remains STOP. */
-/* Current remote full stick: 20 * 10 * 660 * 2*pi / (60 * 19 * 1000). */
-#define CHASSIS_NAV_MAX_SPEED_MPS       0.7275267f
+#define CHASSIS_WHEEL_MAX_RPM               5500.0f  /* Operator-selected cap; current mixed demand peaks near 4624.06 rpm. */
+/* Remote keeps its legacy units; these limits apply to the translation vector
+ * before the existing slew and muzzle-to-body transform. Zero stays zero. */
+#define CHASSIS_REMOTE_MAX_INPUT          198000.0f /* 30 * 10 * 660: previous full stick increased by 50%. */
+#define CHASSIS_REMOTE_UNITS_PER_MPS \
+    (60.0f * 19.0f * 1000.0f / 6.28318530718f)
+#define CHASSIS_REMOTE_MIN_SPEED_MPS          0.2f
+#define CHASSIS_NAV_MIN_SPEED_MPS             0.2f  /* Nonzero translation magnitude; zero remains STOP. */
+/* Remote full stick: 30 * 10 * 660 * 2*pi / (60 * 19 * 1000). */
+#define CHASSIS_NAV_MAX_SPEED_MPS       1.0912901f
 /* Remote nominal spin: 31667 * MAX_SCALE * (pi/180) * 2*pi*sqrt(2)/(60*19).
  * Match rotor RPM targets across legacy remote and navigation SI kinematics. */
 #define CHASSIS_NAV_MAX_YAW_RATE_RADPS \

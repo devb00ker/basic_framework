@@ -119,6 +119,19 @@ static inline void ChassisNavigationTranslation(float *x, float *y)
     }
 }
 
+/* Remote stick deadband is applied by the caller. Limit vector magnitude in
+ * legacy units without changing its direction, neutral or pure spin. */
+static inline void ChassisRemoteTranslation(float *x, float *y)
+{
+    const float norm=hypotf(*x,*y);
+    if (norm>0.0f) {
+        const float target=fminf(CHASSIS_REMOTE_MAX_INPUT,
+            fmaxf(CHASSIS_REMOTE_MIN_SPEED_MPS*CHASSIS_REMOTE_UNITS_PER_MPS,norm));
+        *x=(*x/norm)*target;
+        *y=(*y/norm)*target;
+    }
+}
+
 static inline void ChassisSlewVector(float *x, float *y, float target_x, float target_y,
                                     float accel, float decel, float dt)
 {

@@ -102,7 +102,7 @@ static void qualify_and_handshake(void)
     test_requested=1;pass(2,1,1);
     assert(!g_usb_navigation.target_active && recovery.zero_seen);
     nav_vx=0.1f;pass(2,0,1);
-    assert(g_usb_navigation.target_active && fabsf(g_usb_navigation.target_vx_mps-0.4f)<1e-6f);
+    assert(g_usb_navigation.target_active && fabsf(g_usb_navigation.target_vx_mps-0.2f)<1e-6f);
 }
 static void expect_zero(void)
 {
@@ -110,12 +110,58 @@ static void expect_zero(void)
         g_usb_navigation.target_vy_mps==0 && g_usb_navigation.target_wz_radps==0);
     assert(recovery.match_session);
 }
+static void check_measured_chassis_feedback(void)
+{
+    /* Independent forward model: logical wheel order LF/RF/LB/RB. This checks
+     * the measured inverse against the command convention, not target echo. */
+    const float k=60.0f*19.0f/(2.0f*3.14159265358979323846f*0.0775f*sqrtf(2.0f));
+    chassis_debug.tick_ms=1u;
+    g_usb_navigation.target_vx_mps=-0.123f;
+    g_usb_navigation.target_vy_mps=0.234f;
+    g_usb_navigation.target_wz_radps=-0.345f;
+    for (unsigned angle=0;angle<360;++angle) {
+        const float a=(float)angle*0.017453292519943295f;
+        const float speeds[]={0.0f,0.2f,CHASSIS_NAV_MAX_SPEED_MPS};
+        for (unsigned j=0;j<3;++j) for (int spin=-1;spin<=1;++spin) {
+            const float forward=speeds[j]*cosf(a),left=speeds[j]*sinf(a);
+            const float turn=(float)spin*3.01559f,rot=0.4145f*turn;
+            chassis_debug.wheel_actual_rpm[0]=k*(-forward+left+rot);
+            chassis_debug.wheel_actual_rpm[1]=k*(-forward-left-rot);
+            chassis_debug.wheel_actual_rpm[2]=k*( forward+left-rot);
+            chassis_debug.wheel_actual_rpm[3]=k*( forward-left+rot);
+            float vx,vy,wz;uint32_t fault;
+            assert(NavigationAdapterGetChassisFeedback(&vx,&vy,&wz,&fault));
+            assert(fault==0u);
+            assert(fabsf(vx-forward)<0.00001f && fabsf(vy-left)<0.00001f);
+            assert(fabsf(wz-turn)<0.00001f);
+        }
+    }
+    const float forward=0.4f,left=-0.2f,turn=1.0f,rot=0.4145f*turn;
+    chassis_debug.wheel_actual_rpm[0]=k*(-forward+left+rot);
+    chassis_debug.wheel_actual_rpm[1]=k*(-forward-left-rot);
+    chassis_debug.wheel_actual_rpm[2]=k*( forward+left-rot);
+    chassis_debug.wheel_actual_rpm[3]=k*( forward-left+rot);
+    assert(SendChassisFeedback(tick));
+    assert(ReadU16(saved_tx+4)==0x8001 && (ReadU16(saved_tx+6)&1u));
+    assert(fabsf(ReadFloat32(saved_tx+14)-forward)<0.00001f);
+    assert(fabsf(ReadFloat32(saved_tx+18)-left)<0.00001f);
+    assert(fabsf(ReadFloat32(saved_tx+22)-turn)<0.00001f);
+    finish();
+    chassis_debug.feedback_fault_mask=1u;
+    float vx,vy,wz;uint32_t fault;
+    assert(!NavigationAdapterGetChassisFeedback(&vx,&vy,&wz,&fault) && fault==1u);
+    memset((void *)&chassis_debug,0,sizeof(chassis_debug));
+    g_usb_navigation.target_vx_mps=g_usb_navigation.target_vy_mps=0;
+    g_usb_navigation.target_wz_radps=0;
+    puts("PASS: 3240 measured wheel-to-body cases and actual 0x8001 payload; +forward/+left inverse, fault flag and no target echo.");
+}
 int main(void)
 {
     diag=(GimbalNavigationDiagnostics){.big_yaw_online=1,.big_yaw_angle_valid=1,
         .small_yaw_online=1,.pitch_online=1,.big_yaw_ecd=3420,.reference_epoch=1,
         .imu_valid=1,.yaw_state=2,.pitch_state=2};
     NavigationAdapterInit();
+    check_measured_chassis_feedback();
     /* Actual adapter conversion must share the remounted chassis-forward zero. */
     const uint16_t calibration_ecd[]={3420u,5468u,1372u,7516u,100u};
     const float calibration_deg[]={0.0f,90.0f,-90.0f,-180.0f,-145.8984375f};
@@ -132,7 +178,7 @@ int main(void)
         unsigned old[5]; memcpy(old,counts,sizeof(counts));
         for (unsigned i=0;i<200;++i) pass(mode,i%10==0,i%4==0);
         if (mode<2) assert(!g_usb_navigation.target_active);
-        else { assert(g_usb_navigation.target_active); assert(fabsf(g_usb_navigation.target_vx_mps-0.4f)<1e-6f); }
+        else { assert(g_usb_navigation.target_active); assert(fabsf(g_usb_navigation.target_vx_mps-0.2f)<1e-6f); }
         assert(counts[0]-old[0]>=99);
         assert(counts[1]-old[1]>=40 && counts[1]-old[1]<=60);
         assert(counts[2]-old[2]>=19 && counts[2]-old[2]<=21);
@@ -215,7 +261,8 @@ int main(void)
     // Real 0x0201 parsing and execution: floor the magnitude, never components.
     const float inputs[][3] = {{0,0,0},{0,0,0.5f},
         {0,0,CHASSIS_NAV_MAX_YAW_RATE_RADPS},{0,0,-CHASSIS_NAV_MAX_YAW_RATE_RADPS},
-        {0.4f,0,CHASSIS_NAV_MAX_YAW_RATE_RADPS},
+        {0.2f,0,CHASSIS_NAV_MAX_YAW_RATE_RADPS},
+        {CHASSIS_NAV_MAX_SPEED_MPS,0,CHASSIS_NAV_MAX_YAW_RATE_RADPS},
         {0.1f,0,0},{-0.03f,0.04f,0},
         {0.4f,0,0},{0.5f,0.5f,0},{CHASSIS_NAV_MAX_SPEED_MPS,0,0},
         {1e-20f,-1e-20f,0}};
@@ -226,14 +273,38 @@ int main(void)
         assert(g_usb_navigation.rx_vx_mps==nav_vx && g_usb_navigation.rx_vy_mps==nav_vy);
         const float speed=hypotf(nav_vx,nav_vy);
         const float actual=hypotf(g_usb_navigation.target_vx_mps,g_usb_navigation.target_vy_mps);
-        const float wanted=speed==0 ? 0 : fmaxf(0.4f,speed);
+        const float wanted=speed==0 ? 0 : fmaxf(0.2f,speed);
         assert(fabsf(actual-wanted)<1e-6f && g_usb_navigation.target_wz_radps==nav_wz);
         if (speed>0) {
             assert(fabsf(g_usb_navigation.target_vx_mps/actual-nav_vx/speed)<1e-6f);
             assert(fabsf(g_usb_navigation.target_vy_mps/actual-nav_vy/speed)<1e-6f);
         }
     }
-    const float invalid[][3]={{0.728f,0,0},{0.6f,0.6f,0},
+    /* No C-board goal state or unconditional spin: only fresh admitted frames. */
+    nav_vx=nav_vy=nav_wz=0;pass(2,1,1);
+    assert(g_usb_navigation.target_active && g_usb_navigation.target_wz_radps==0);
+    const uint32_t active_count=g_usb_navigation.target_active_count;
+    for (unsigned i=0;i<800;++i) {
+        nav_wz=fminf(3.01559f,0.8f*0.005f*(float)(i+1));
+        pass(2,i%10==0,1);
+        assert(g_usb_navigation.target_active && g_usb_navigation.target_vx_mps==0 &&
+               g_usb_navigation.target_vy_mps==0 && g_usb_navigation.target_wz_radps==nav_wz);
+    }
+    for (unsigned phase=0;phase<5;++phase) for (unsigned i=0;i<360;++i) {
+        /* Waiting/reached/blocked translation = pure spin; a new goal changes XY
+         * only. During translation Jetson rotates fixed world XY into body XY. */
+        const float heading=(float)i*0.017453292519943295f;
+        const float speed=phase==1 ? 0.4f : phase==2 ? 1.09129f : 0.0f;
+        nav_vx=speed*cosf(heading);nav_vy=-speed*sinf(heading);nav_wz=3.01559f;
+        pass(2,i%10==0,1);
+        assert(g_usb_navigation.target_active && g_usb_navigation.target_wz_radps==3.01559f);
+        assert(fabsf(g_usb_navigation.target_vx_mps-nav_vx)<0.000001f &&
+               fabsf(g_usb_navigation.target_vy_mps-nav_vy)<0.000001f);
+        assert(g_usb_navigation.target_active_count==active_count);
+    }
+    puts("PASS: fresh zero stays zero; 0.8rad/s2 input ramp, continuous spin with no XY, rotating body XY, changed goals and blocked translation never reset wz.");
+    const float invalid[][3]={{1.092f,0,0},{0.8f,0.8f,0},
+        {0.4f,0,3.016f},{0.4f,0,-3.016f},
         {0,0,CHASSIS_NAV_MAX_YAW_RATE_RADPS+0.001f},
         {0,0,-CHASSIS_NAV_MAX_YAW_RATE_RADPS-0.001f},
         {0,0,NAN},{0,0,INFINITY},{NAN,0,0},{INFINITY,0,0}};
@@ -253,6 +324,6 @@ int main(void)
     assert(!g_usb_navigation.target_active && g_usb_navigation.target_vx_mps==0 &&
            g_usb_navigation.target_vy_mps==0 && g_usb_navigation.target_wz_radps==0);
     finish();
-    puts("PASS: navigation zero/pure rotation, 0.4m/s magnitude floor, direction/sign, remote-aligned max, diagonal rejection, nonfinite input and STOP/timeout preservation.");
+    puts("PASS: navigation zero/pure rotation, 0.2m/s magnitude floor, direction/sign, remote-aligned max, diagonal rejection, nonfinite input and STOP/timeout preservation.");
     printf("PASS: production USB+adapter competition recovery: three modes, fault stop <=5ms model, S retained through 2000ms faults, >=1000ms stable, fresh edge+zero handshake, RC unknown, Pause/exit/STOP, 100ms timeout, real 0x8003 and 0x8004/0x8006. counts=%u/%u/%u/%u/%u\n",counts[0],counts[1],counts[2],counts[3],counts[4]);
 }

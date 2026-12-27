@@ -253,8 +253,10 @@ uint8_t NavigationAdapterGetChassisFeedback(float *vx_mps, float *vy_mps,
     for (unsigned i = 0u; i < 4u; ++i)
         q[i] = chassis_debug.wheel_actual_rpm[i] / NAV_REDUCTION_RATIO *
                (NAV_TWO_PI * NAV_WHEEL_RADIUS_M) / 60.0f;
-    *vx_mps = NAV_SQRT_2 * (-q[0] + q[1] - q[2] + q[3]) / 4.0f;
-    *vy_mps = NAV_SQRT_2 * (-q[0] - q[1] + q[2] + q[3]) / 4.0f;
+    /* Inverse of ChassisOmniTranslation/Rotation, LF/RF/LB/RB logical order.
+     * Keep USB feedback in the same +forward/+left body frame as 0x0201. */
+    *vx_mps = NAV_SQRT_2 * (-q[0] - q[1] + q[2] + q[3]) / 4.0f;
+    *vy_mps = NAV_SQRT_2 * ( q[0] - q[1] + q[2] - q[3]) / 4.0f;
     *wz_radps = NAV_SQRT_2 * (q[0] - q[1] - q[2] + q[3]) /
                  (4.0f * NAV_ROTATION_ARM_M);
     *fault_mask = chassis_debug.feedback_fault_mask;
