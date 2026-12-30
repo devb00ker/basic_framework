@@ -5,6 +5,8 @@
 #include "message_center.h"
 #include "bsp_dwt.h"
 #include "general_def.h"
+#include "remote_control.h"
+#include "friction_brake.h"
 #include <math.h>
 
 /* 对于双发射机构的机器人,将下面的数据封装成结构体即可,生成两份shoot应用实例 */
@@ -18,6 +20,113 @@ static Shoot_Upload_Data_s shoot_feedback_data; // 来自cmd的发射控制信�
 
 // dwt定时,计算冷却用
 static float hibernate_time = 0, dead_time = 0;
+
+volatile ShootFrictionDebug shoot_friction_debug;
+static struct {
+    FrictionBrakeControl brake;
+    uint32_t command_tick,generation;
+    uint8_t running;
+} friction_control;
+
+static uint8_t FrictionOperatorValid(const RemoteControlSnapshot *rc)
+{
+    /* Formal sentry build: only the existing N-mode left-button path fires. */
+    return rc->online && rc->mode==1u && !rc->pause && rc->switch_right==RC_SW_MID;
+}
+
+static uint8_t FrictionFeedbackHealthy(uint32_t now,float rpm[2])
+{
+    DJIMotorInstance *motors[2]={friction_l,friction_r};
+    uint8_t healthy=1u;
+    for (unsigned i=0;i<2;++i) {
+        rpm[i]=(float)motors[i]->measure.raw_speed_rpm;
+        healthy&=motors[i]->feed_cnt!=0u && DaemonIsOnline(motors[i]->daemon) &&
+            (uint32_t)(now-motors[i]->last_feedback_ms)<FRICTION_BRAKE_FEEDBACK_TIMEOUT_MS &&
+            isfinite(motors[i]->measure.speed_aps);
+    }
+    return healthy;
+}
+
+static void FrictionClearPID(PIDInstance *pid)
+{
+    pid->Iout=pid->ITerm=pid->Last_ITerm=0;
+    pid->Pout=pid->Dout=pid->Last_Dout=pid->Output=pid->Last_Output=0;
+    pid->Err=pid->Last_Err=pid->Ref=0;
+    pid->Last_Measure=pid->Measure;
+    DWT_GetDeltaT(&pid->DWT_CNT);
+}
+
+/* Runs in the final CAN sender, not through motor reversal or a second current
+ * PID. Both the measured RPM and the resulting current use native motor signs. */
+static float FrictionOutputFilter(DJIMotorInstance *motor,float normal)
+{
+    const uint32_t irq=__get_PRIMASK();__disable_irq();
+    const unsigned i=motor==friction_l ? 0u : 1u;
+    const uint32_t now=HAL_GetTick();
+    RemoteControlSnapshot rc;RemoteControlGetSnapshot(&rc);
+    float rpm[2],output=0;
+    const uint8_t healthy=FrictionFeedbackHealthy(now,rpm);
+    if (!FrictionOperatorValid(&rc) || !healthy || rc.generation!=friction_control.generation ||
+        (uint32_t)(now-friction_control.command_tick)>=FRICTION_BRAKE_COMMAND_TIMEOUT_MS) {
+        friction_control.brake=(FrictionBrakeControl){0};friction_control.running=0;
+    } else if (friction_control.running && rc.custom_left) {
+        output=isfinite(normal) ? fmaxf(-FRICTION_CURRENT_LIMIT,fminf(FRICTION_CURRENT_LIMIT,normal)) : 0;
+    } else if (!friction_control.running && !rc.custom_left && FRICTION_BRAKE_ENABLE) {
+        if ((uint32_t)(now-friction_control.brake.start_tick)>=FRICTION_BRAKE_MAX_MS)
+            friction_control.brake.active_mask=0u;
+        if (fabsf(rpm[i])<=FRICTION_BRAKE_STOP_RPM)
+            friction_control.brake.active_mask&=(uint8_t)~(1u<<i);
+        if (friction_control.brake.active_mask&(1u<<i))
+            output=FrictionBrakeCurrent(rpm[i]);
+    } else if (rc.custom_left) {
+        /* Repress cancels braking now; only a subsequent ShootTask may restart. */
+        friction_control.brake=(FrictionBrakeControl){0};
+    }
+    if (!friction_control.running || !rc.custom_left) {
+        FrictionClearPID(&motor->motor_controller.speed_PID);
+        FrictionClearPID(&motor->motor_controller.current_PID);
+    }
+    if (motor->stop_flag==MOTOR_STOP) output=0;
+    shoot_friction_debug.running=friction_control.running;
+    shoot_friction_debug.feedback_valid=healthy;
+    shoot_friction_debug.raw_rpm[i]=rpm[i];
+    shoot_friction_debug.brake_mask=friction_control.brake.active_mask;
+    shoot_friction_debug.output_current[i]=output;
+    __set_PRIMASK(irq);
+    return output;
+}
+
+static uint8_t FrictionControlStep(void)
+{
+    const uint32_t irq=__get_PRIMASK();__disable_irq();
+    const uint32_t now=HAL_GetTick();
+    RemoteControlSnapshot rc;RemoteControlGetSnapshot(&rc);
+    float rpm[2];
+    const uint8_t healthy=FrictionFeedbackHealthy(now,rpm);
+    const uint8_t running=FrictionOperatorValid(&rc) && healthy && rc.custom_left &&
+        shoot_cmd_recv.shoot_mode==SHOOT_ON && shoot_cmd_recv.friction_mode==FRICTION_ON;
+    const uint8_t allowed=FrictionOperatorValid(&rc) && (running || !rc.custom_left);
+    const uint8_t mask=FrictionBrakeStep(&friction_control.brake,now,rc.generation,
+                                       running,allowed,healthy,rpm);
+    friction_control.command_tick=now;friction_control.generation=rc.generation;
+    friction_control.running=running;
+    DJIMotorInstance *motors[2]={friction_l,friction_r};
+    for (unsigned i=0;i<2;++i) {
+        if (running || (mask&(1u<<i))) DJIMotorEnable(motors[i]);
+        else DJIMotorStop(motors[i]);
+        if (!running) {
+            FrictionClearPID(&motors[i]->motor_controller.speed_PID);
+            FrictionClearPID(&motors[i]->motor_controller.current_PID);
+        }
+        shoot_friction_debug.raw_rpm[i]=rpm[i];
+    }
+    shoot_friction_debug.tick_ms=now;shoot_friction_debug.generation=rc.generation;
+    shoot_friction_debug.brake_start_ms=friction_control.brake.start_tick;
+    shoot_friction_debug.running=running;shoot_friction_debug.feedback_valid=healthy;
+    shoot_friction_debug.brake_mask=mask;
+    __set_PRIMASK(irq);
+    return running;
+}
 
 /* 拨弹盘卡弹保护参数：M2006反馈的实际电流和编码器速度用于判断堵转。 */
 #define LOADER_JAM_CURRENT_THRESHOLD      1800.0f  // 正常约520，卡弹判定留出约3倍余量
@@ -172,7 +281,7 @@ void ShootInit()
                 .Kd = 0,
                 .Improve = PID_Integral_Limit,
                 .IntegralLimit = 10000,
-                .MaxOut = 15000,
+                .MaxOut = FRICTION_CURRENT_LIMIT,
             },
             .current_PID = {
                 .Kp = 0.7, // 0.7
@@ -180,7 +289,7 @@ void ShootInit()
                 .Kd = 0,
                 .Improve = PID_Integral_Limit,
                 .IntegralLimit = 10000,
-                .MaxOut = 15000,
+                .MaxOut = FRICTION_CURRENT_LIMIT,
             },
         },
         .controller_setting_init_config = {
@@ -201,6 +310,9 @@ void ShootInit()
     friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
     friction_r = DJIMotorInit(&friction_config);
     DJIMotorStop(friction_r);
+    /* Installed once before motor/robot tasks start; other motors retain NULL. */
+    friction_l->output_filter=FrictionOutputFilter;
+    friction_r->output_filter=FrictionOutputFilter;
 
     // 拨盘电机
     Motor_Init_Config_s loader_config = {
@@ -261,18 +373,17 @@ void ShootTask()
     // 从cmd获取控制数据
     SubGetMessage(shoot_sub, &shoot_cmd_recv);
 
-    // 对shoot mode等于SHOOT_STOP的情况特殊处理,直接停止所有电机(紧急停止)
-    if (shoot_cmd_recv.shoot_mode == SHOOT_OFF)
+    /* A normal N-mode button release may brake the friction wheels briefly.
+     * Emergency/unknown input has no brake permission and remains zero current. */
+    const uint8_t friction_running=FrictionControlStep();
+    if (!friction_running)
     {
         LoaderRecoveryReset();
-        DJIMotorStop(friction_l);
-        DJIMotorStop(friction_r);
         DJIMotorStop(loader);
+        shoot_cmd_recv.load_mode=LOAD_STOP; /* No feeding while braking. */
     }
     else // 恢复运行
     {
-        DJIMotorEnable(friction_l);
-        DJIMotorEnable(friction_r);
         DJIMotorEnable(loader);
     }
 
@@ -323,7 +434,7 @@ void ShootTask()
     }
 
     // 确定是否开启摩擦轮,后续可能修改为键鼠模式下始终开启摩擦轮(上场时建议一直开启)
-    if (shoot_cmd_recv.friction_mode == FRICTION_ON)
+    if (friction_running)
     {
         // 根据收到的弹速设置设定摩擦轮电机参考值,需实测后填入
         switch (shoot_cmd_recv.bullet_speed)

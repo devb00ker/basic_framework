@@ -11,6 +11,9 @@ static uint8_t imu_valid=1;
 static attitude_t imu;
 static Gimbal_Ctrl_Cmd_s command;
 static float chassis_heading;
+static float big_response_s,small_response_s;
+static float big_load_rate;
+static float imu_noise_amplitude;
 static Publisher_t pub;
 static Subscriber_t sub;
 uint32_t HAL_GetTick(void) { return tick; }
@@ -52,7 +55,11 @@ static void advance_motor(DJIMotorInstance *m)
             (m->motor_controller.pid_ref-m->measure.total_angle),
             -m->motor_controller.angle_PID.MaxOut,m->motor_controller.angle_PID.MaxOut);
         if (m->motor_controller.speed_feedforward_ptr) rate+=*m->motor_controller.speed_feedforward_ptr;
+        if (m==big_yaw) rate+=big_load_rate;
     }
+    const float response_s=m==big_yaw ? big_response_s : m==small_yaw ? small_response_s : 0;
+    if (response_s>0 && m->stop_flag==MOTOR_ENALBED)
+        rate=m->measure.speed_aps+0.005f/(response_s+0.005f)*(rate-m->measure.speed_aps);
     m->measure.speed_aps=rate;
     m->measure.total_angle+=rate*0.005f;
     float angle=fmodf(m->measure.total_angle,360.0f);
@@ -67,7 +74,8 @@ static void advance(float chassis_rate)
     advance_motor(small_yaw);
     chassis_heading+=chassis_rate*0.005f;
     imu.YawTotalAngle=chassis_heading+big_yaw->measure.total_angle+
-        small_yaw->measure.total_angle-small_zero_total;
+        small_yaw->measure.total_angle-small_zero_total+
+        ((tick/5)%2 ? imu_noise_amplitude : -imu_noise_amplitude);
     fresh();
 }
 static void recover_in_s(void)
@@ -86,6 +94,7 @@ static void recover_in_s(void)
 int main(void)
 {
     GimbalInit();
+    assert(big_yaw->motor_controller.angle_PID.MaxOut==GIMBAL_BIG_YAW_HOME_MAX_SPEED_DPS);
     tick=100;
     yaw_state=YAW_ACTIVE; pitch_state=PITCH_ACTIVE;
     yaw_homed=pitch_homed=1;
@@ -156,12 +165,115 @@ int main(void)
         }
         assert(fabsf(imu.YawTotalAngle-aim_heading)<2.0f);
     }
+    /* Remote only: ramp actual base motion to the 9000rpm wheel spin and check ground
+     * hold plus +/-manual pointing. No navigation-rate command is involved. */
+    command.scan_auto_requested=0;command.stabilize_camera_yaw=1;
+    command.scan_manual_rate_dps=0; /* Real RobotCMD clears scan-only input in remote mode. */
+    for (int sign=-1;sign<=1;sign+=2) {
+        for (unsigned i=0;i<800;++i) advance(0);
+        for (unsigned i=0;i<1100;++i)
+            advance((float)sign*fminf(751.5058f,(float)(i+1)*0.005f*171.48f));
+        for (unsigned pointing=0;pointing<3;++pointing) {
+            const float world_rate=pointing==0 ? 0 : pointing==1 ? 90.0f : -90.0f;
+            float start=0;
+            for (unsigned i=0;i<1600;++i) {
+                command.yaw+=world_rate*0.005f;
+                advance((float)sign*751.5058f);
+                assert(camera_yaw_hold.tracking && big_yaw->stop_flag==MOTOR_ENALBED);
+                assert(BigYawRunSpeedLimit()==GIMBAL_REMOTE_BIG_YAW_MAX_SPEED_DPS);
+                assert(remote_ground_feedback.valid && fabsf(remote_ground_feedback.correction_dps)<=35);
+                assert(big_yaw->motor_controller.angle_PID.Kp==GIMBAL_REMOTE_BIG_YAW_ANGLE_KP);
+                assert(small_yaw->motor_controller.angle_PID.Kp==GIMBAL_REMOTE_SMALL_YAW_ANGLE_KP);
+                assert(fabsf(big_yaw->measure.speed_aps)<=GIMBAL_REMOTE_BIG_YAW_MAX_SPEED_DPS+0.01f);
+                assert(small_position>soft_min && small_position<soft_max);
+                if (i==999) start=imu.YawTotalAngle;
+            }
+            assert(fabsf((imu.YawTotalAngle-start)/3-world_rate)<1.0f);
+            if (pointing==0) {
+                assert(fabsf(camera_yaw_hold.heading_error_deg)<1.0f);
+                assert(fabsf(camera_yaw_hold.speed_feedforward_dps)>740);
+            }
+        }
+    }
+    /* Non-ideal motor response: compare peak ground error and small-axis travel
+     * across RC full-spin acceleration, hold, rapid stop and reversal. */
+    for (unsigned i=0;i<1600;++i) advance(0);
+    big_response_s=0.050f;small_response_s=0.015f;
+    float lag_peak_error=0,lag_peak_joint=0,lag_abs_error=0,base_rate=0;
+    const float phases[]={751.5058f,0,-751.5058f,0};
+    unsigned lag_samples=0;
+    for (unsigned phase=0;phase<4;++phase) for (unsigned i=0;i<1800;++i) {
+        const float slew=fabsf(phases[phase])>fabsf(base_rate) ? 171.48f : 617.06f;
+        base_rate+=YawClamp(phases[phase]-base_rate,-slew*0.005f,slew*0.005f);
+        advance(base_rate);
+        assert(camera_yaw_hold.tracking && big_yaw->stop_flag==MOTOR_ENALBED);
+        assert(small_position>soft_min && small_position<soft_max);
+        assert(fabsf(big_yaw->measure.speed_aps)<=1000.01f);
+        lag_peak_error=fmaxf(lag_peak_error,fabsf(camera_yaw_hold.heading_error_deg));
+        lag_peak_joint=fmaxf(lag_peak_joint,fabsf(small_position));
+        lag_abs_error+=fabsf(camera_yaw_hold.heading_error_deg);++lag_samples;
+    }
+    printf("RC_LAG_METRICS peak_error=%.6f peak_joint=%.6f mean_error=%.6f\n",
+        lag_peak_error,lag_peak_joint,lag_abs_error/lag_samples);
+    /* The identical pre-change lag model gave 3.540039 / 6.459961 / 0.480816. */
+    assert(lag_peak_error<0.85f && lag_peak_joint<4.5f && lag_abs_error/lag_samples<0.11f);
+    /* Steady full spin with load pulses on big yaw; feedback reports actual
+     * movement so the shared ground-hold and residual paths must reject it. */
+    float disturbance_peak=0,disturbance_sum=0;
+    for (unsigned direction=0;direction<2;++direction) {
+        const float target=direction ? -751.5058f : 751.5058f;
+        for (unsigned i=0;i<1800;++i) {
+            base_rate+=YawClamp(target-base_rate,-171.48f*0.005f,171.48f*0.005f);
+            advance(base_rate);
+        }
+        for (unsigned i=0;i<2400;++i) {
+            const unsigned pulse=i%160;
+            big_load_rate=pulse<20 ? 80 : pulse>=80 && pulse<100 ? -80 : 0;
+            advance(base_rate);
+            assert(camera_yaw_hold.tracking && small_position>soft_min && small_position<soft_max);
+            disturbance_peak=fmaxf(disturbance_peak,fabsf(camera_yaw_hold.heading_error_deg));
+            disturbance_sum+=fabsf(camera_yaw_hold.heading_error_deg);
+        }
+        big_load_rate=0;
+        for (unsigned i=0;i<1600;++i) {
+            base_rate+=YawClamp(-base_rate,-617.06f*0.005f,617.06f*0.005f);advance(base_rate);
+        }
+    }
+    printf("RC_DISTURBANCE peak_error=%.6f mean_error=%.6f\n",disturbance_peak,disturbance_sum/4800);
+    /* Prior version: 1.311523 peak, 0.585784 mean under these identical pulses. */
+    assert(disturbance_peak<1.2f && disturbance_sum/4800<0.53f);
+    imu_noise_amplitude=0.025f;
+    for (unsigned i=0;i<3000;++i) {
+        base_rate+=YawClamp(751.5058f-base_rate,-171.48f*0.005f,171.48f*0.005f);
+        advance(base_rate);
+        assert(camera_yaw_hold.tracking && remote_ground_feedback.valid);
+        assert(fabsf(remote_ground_feedback.correction_dps)<=35);
+        assert(small_position>soft_min && small_position<soft_max);
+        if (i>1500) assert(fabsf(camera_yaw_hold.heading_error_deg)<0.3f);
+    }
+    imu_noise_amplitude=0;
+    for (unsigned i=0;i<1600;++i) {
+        base_rate+=YawClamp(-base_rate,-617.06f*0.005f,617.06f*0.005f);advance(base_rate);
+    }
+    big_response_s=small_response_s=0;
+    for (unsigned i=0;i<800;++i) advance(0);
+    command.stabilize_camera_yaw=0;command.scan_auto_requested=1;
+    fresh();
+    assert(BigYawRunSpeedLimit()==GIMBAL_BIG_YAW_MAX_SPEED_DPS);
+    assert(!remote_ground_feedback.valid && remote_ground_feedback.correction_dps==0);
+    assert(big_yaw->motor_controller.angle_PID.Kp==GIMBAL_BIG_YAW_ANGLE_KP);
+    assert(small_yaw->motor_controller.angle_PID.Kp==GIMBAL_SMALL_YAW_ANGLE_KP);
+    assert(fabsf(big_yaw->motor_controller.angle_PID.MaxOut+fabsf(big_spin_speed_ff)-500)<0.001f);
+    puts("PASS: RC-only 1000dps yaw budget tracks +/-751.506dps base plus +/-90dps manual aim in ideal GimbalTask; navigation remains 500dps with unchanged joint bounds.");
     // A fresh lock is a local adapter input, never synthesized from USB HB.
     GimbalSubmitAimTarget(20,1,1); fresh();
     assert(scan_state.scan_mode==GIMBAL_SCAN_TRACK);
     imu_valid=0; fresh();
     assert(scan_state.scan_mode==GIMBAL_SCAN_FAULT);
     assert(big_yaw->stop_flag==MOTOR_STOP && small_yaw->stop_flag==MOTOR_STOP);
+    assert(!remote_ground_feedback.valid && remote_ground_feedback.correction_dps==0);
+    assert(big_yaw->motor_controller.angle_PID.Kp==GIMBAL_BIG_YAW_ANGLE_KP);
+    assert(small_yaw->motor_controller.angle_PID.Kp==GIMBAL_SMALL_YAW_ANGLE_KP);
     assert(big_yaw->motor_controller.speed_PID.Ki==0);
     imu_valid=1; recover_in_s();
     GimbalSubmitAimTarget(0,0,0);

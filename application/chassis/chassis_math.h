@@ -5,60 +5,20 @@
 #include <stdint.h>
 #include "chassis_tuning.h"
 
-typedef struct
+/* RC full-stick gain / pure-spin target derive from the retained wheel bound,
+ * rather than independent body m/s or fixed 63000*70% spin ceilings. */
+static inline float ChassisRemoteFullStickInput(float radius_mm)
 {
-    float scale;
-    float filtered_load;
-    float overload_s;
-    float recovery_s;
-    uint8_t reducing;
-} CameraSpinGovernor;
+    return CHASSIS_REMOTE_WHEEL_MAX_RPM * 1.41421356237f * radius_mm;
+}
 
-/* A negative load marks unavailable or stale yaw feedback. */
-static inline float CameraSpinUpdate(CameraSpinGovernor *spin, float yaw_load, float dt)
+static inline float ChassisRemoteSpinInput(float radius_mm, float arm_mm, float yaw_load)
 {
-    if (!isfinite(yaw_load) || yaw_load < 0.0f || !isfinite(dt) || !(dt > 0.0f && dt <= 0.020f))
-    {
-        *spin = (CameraSpinGovernor){0};
+    /* Invalid feedback still vetoes spin; finite high load does not derate. */
+    if (!isfinite(yaw_load) || yaw_load < 0.0f || !isfinite(radius_mm) ||
+        !isfinite(arm_mm) || radius_mm <= 0.0f || arm_mm <= 0.0f)
         return 0.0f;
-    }
-
-    if (spin->scale == 0.0f)
-    {
-        spin->scale = CHASSIS_CAMERA_SPIN_START_SCALE;
-        spin->filtered_load = fminf(yaw_load, 3.0f);
-    }
-
-    const float blend = dt / (CHASSIS_CAMERA_SPIN_LOAD_FILTER_S + dt);
-    spin->filtered_load += blend * (fminf(yaw_load, 3.0f) - spin->filtered_load);
-    spin->reducing = 0u;
-    if (spin->filtered_load > 1.03f)
-    {
-        spin->overload_s = fminf(CHASSIS_CAMERA_SPIN_OVERLOAD_S, spin->overload_s + dt);
-        spin->recovery_s = 0.0f;
-    }
-    else
-    {
-        spin->overload_s = 0.0f;
-        if (spin->filtered_load < CHASSIS_CAMERA_SPIN_RECOVERY_LOAD)
-            spin->recovery_s = fminf(CHASSIS_CAMERA_SPIN_RECOVERY_S, spin->recovery_s + dt);
-        else
-            spin->recovery_s = 0.0f;
-    }
-    // Short startup/steering transients do not lower the nominal spin target.
-    // Large instantaneous errors still trigger reduction without the dwell.
-    if (yaw_load >= CHASSIS_CAMERA_SPIN_SEVERE_LOAD ||
-        spin->overload_s >= CHASSIS_CAMERA_SPIN_OVERLOAD_S)
-    {
-        spin->reducing = 1u;
-        spin->recovery_s = 0.0f;
-        spin->scale = fmaxf(CHASSIS_CAMERA_SPIN_MIN_SCALE,
-                            spin->scale - CHASSIS_CAMERA_SPIN_DECEL_PER_S * dt);
-    }
-    else if (spin->recovery_s >= CHASSIS_CAMERA_SPIN_RECOVERY_S)
-        spin->scale = fminf(CHASSIS_CAMERA_SPIN_MAX_SCALE,
-                            spin->scale + CHASSIS_CAMERA_SPIN_ACCEL_PER_S * dt);
-    return spin->scale;
+    return CHASSIS_REMOTE_WHEEL_MAX_RPM * radius_mm / (arm_mm * 0.01745329252f);
 }
 
 static inline float ChassisSpinSlew(float current, float target, int spin_enabled, float dt)
@@ -119,14 +79,13 @@ static inline void ChassisNavigationTranslation(float *x, float *y)
     }
 }
 
-/* Remote stick deadband is applied by the caller. Limit vector magnitude in
- * legacy units without changing its direction, neutral or pure spin. */
+/* RC deadband is applied by the caller. Keep the nonzero floor only; no body
+ * translation ceiling here. Final wheel mixing still enforces rotor RPM. */
 static inline void ChassisRemoteTranslation(float *x, float *y)
 {
     const float norm=hypotf(*x,*y);
     if (norm>0.0f) {
-        const float target=fminf(CHASSIS_REMOTE_MAX_INPUT,
-            fmaxf(CHASSIS_REMOTE_MIN_SPEED_MPS*CHASSIS_REMOTE_UNITS_PER_MPS,norm));
+        const float target=fmaxf(CHASSIS_REMOTE_MIN_SPEED_MPS*CHASSIS_REMOTE_UNITS_PER_MPS,norm);
         *x=(*x/norm)*target;
         *y=(*y/norm)*target;
     }

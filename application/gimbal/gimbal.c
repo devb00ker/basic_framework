@@ -336,6 +336,19 @@ static uint8_t YawOnline(DJIMotorInstance *m)
         (uint32_t)(HAL_GetTick() - m->last_feedback_ms) <= GIMBAL_SCAN_FEEDBACK_TIMEOUT_MS);
 }
 
+static uint8_t RemoteYawTrackingRequested(void)
+{
+    return !yaw_cmd.scan_auto_requested && yaw_cmd.stabilize_camera_yaw;
+}
+
+static float BigYawRunSpeedLimit(void)
+{
+    return RemoteYawTrackingRequested() ?
+        GIMBAL_REMOTE_BIG_YAW_MAX_SPEED_DPS : GIMBAL_BIG_YAW_MAX_SPEED_DPS;
+}
+
+static CameraYawGroundFeedback remote_ground_feedback;
+
 static void CheckBigYawContinuity(void)
 {
     if (!YawOnline(big_yaw)) {
@@ -347,7 +360,7 @@ static void CheckBigYawContinuity(void)
     if (big_sample_seen) {
         const float motion = fabsf((float)GimbalWrappedEncoderDelta(big_yaw->measure.ecd,
             big_last_ecd) * GIMBAL_ENCODER_DEG_PER_COUNT);
-        const float allowed = 2.0f + GIMBAL_BIG_YAW_MAX_SPEED_DPS *
+        const float allowed = 2.0f + BigYawRunSpeedLimit() *
             (float)(uint32_t)(tick - big_last_sample_ms) * 0.001f;
         if (motion > allowed) {
             if (!big_angle_fault && ++big_reference_epoch == 0u) big_reference_epoch = 1u;
@@ -376,12 +389,15 @@ static void StopYaw(void)
     DJIMotorStop(small_yaw);
     BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 0u);
     camera_yaw_hold = (CameraYawHold){0};
+    remote_ground_feedback = (CameraYawGroundFeedback){0};
     big_spin_speed_ff = 0.0f;
     small_spin_speed_ff = 0.0f;
     DJIMotorOuterLoop(big_yaw, ANGLE_LOOP);
     scan_owned_yaw = 0u;
     ClearYawPID(big_yaw);
     ClearYawPID(small_yaw);
+    big_yaw->motor_controller.angle_PID.Kp = GIMBAL_BIG_YAW_ANGLE_KP;
+    small_yaw->motor_controller.angle_PID.Kp = GIMBAL_SMALL_YAW_ANGLE_KP;
 }
 
 static DJIMotorInstance *InitYaw(CAN_HandleTypeDef *bus, uint8_t id,
@@ -415,7 +431,7 @@ void GimbalInit(void)
 {
     yaw_imu = INS_Init();
     big_yaw = InitYaw(&hcan1, 3u, GIMBAL_BIG_YAW_ANGLE_KP, GIMBAL_BIG_YAW_SPEED_KP,
-                      GIMBAL_BIG_YAW_MAX_SPEED_DPS, GIMBAL_BIG_YAW_CURRENT_LIMIT,
+                      GIMBAL_BIG_YAW_HOME_MAX_SPEED_DPS, GIMBAL_BIG_YAW_CURRENT_LIMIT,
                       &big_spin_speed_ff);
     big_yaw->motor_controller.speed_PID.Improve = PID_Integral_Limit;
     big_yaw->motor_controller.speed_PID.IntegralLimit = GIMBAL_BIG_YAW_SPIN_INTEGRAL_LIMIT;
@@ -431,6 +447,9 @@ void GimbalInit(void)
 
 static void BeginYaw(void)
 {
+    remote_ground_feedback = (CameraYawGroundFeedback){0};
+    big_yaw->motor_controller.angle_PID.Kp = GIMBAL_BIG_YAW_ANGLE_KP;
+    small_yaw->motor_controller.angle_PID.Kp = GIMBAL_SMALL_YAW_ANGLE_KP;
     BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 0u);
     small_zero_total = small_yaw->measure.total_angle - small_position;
     big_target = big_yaw->measure.total_angle;
@@ -442,6 +461,8 @@ static void BeginYaw(void)
     yaw_manual_moving = 0u;
     yaw_input_idle_s = yaw_brake_remaining_s = 0.0f;
     yaw_state = yaw_homed ? YAW_ACTIVE : YAW_HOME;
+    big_yaw->motor_controller.angle_PID.MaxOut = yaw_homed ? BigYawRunSpeedLimit() :
+                                                          GIMBAL_BIG_YAW_HOME_MAX_SPEED_DPS;
     small_yaw->motor_controller.angle_PID.MaxOut = yaw_homed ? GIMBAL_SMALL_YAW_MAX_SPEED_DPS :
                                                               GIMBAL_SMALL_YAW_HOME_MAX_SPEED_DPS;
     // Set targets before enabling either axis.
@@ -451,6 +472,16 @@ static void BeginYaw(void)
 
 static void CoordinateYaw(float dt, float elapsed_s, uint8_t scan_input)
 {
+    const uint8_t remote_tracking = RemoteYawTrackingRequested();
+    const float base_filter_s = remote_tracking ? CAMERA_REMOTE_YAW_FEEDFORWARD_FILTER_S :
+                                                   CAMERA_YAW_FEEDFORWARD_FILTER_S;
+    const float residual_filter_s = remote_tracking ? CAMERA_REMOTE_SMALL_YAW_RESIDUAL_FILTER_S :
+                                                       CAMERA_SMALL_YAW_RESIDUAL_FILTER_S;
+    big_yaw->motor_controller.angle_PID.Kp = remote_tracking ?
+        GIMBAL_REMOTE_BIG_YAW_ANGLE_KP : GIMBAL_BIG_YAW_ANGLE_KP;
+    small_yaw->motor_controller.angle_PID.Kp = remote_tracking ?
+        GIMBAL_REMOTE_SMALL_YAW_ANGLE_KP : GIMBAL_SMALL_YAW_ANGLE_KP;
+    const float big_speed_limit = BigYawRunSpeedLimit();
     const float big_position = big_yaw->measure.total_angle;
     const float actual_total = big_position + small_position;
     /* Both inputs are ground-heading increments, using the identical IMU hold,
@@ -463,18 +494,25 @@ static void CoordinateYaw(float dt, float elapsed_s, uint8_t scan_input)
     float camera_heading = 0.0f;
     const uint8_t stabilize = (scan_input || yaw_cmd.stabilize_camera_yaw) &&
                               INS_ReadYaw(&camera_heading, CAMERA_YAW_IMU_TIMEOUT_MS);
-    const float compensation = CameraYawHoldStep(&camera_yaw_hold, stabilize, camera_heading,
-                                                  actual_total, input_step, elapsed_s);
+    const float compensation = CameraYawHoldStepWithFilter(&camera_yaw_hold, stabilize, camera_heading,
+                                                  actual_total, input_step, elapsed_s, big_speed_limit, base_filter_s);
     BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, camera_yaw_hold.tracking);
     if (camera_yaw_hold.tracking)
     {
+        const float desired_rate = input_step / elapsed_s;
+        const float ground_correction = CameraYawGroundFeedbackStep(&remote_ground_feedback,
+            remote_tracking, camera_heading, camera_yaw_hold.heading_error_deg, desired_rate, elapsed_s);
+        const float corrected_world_rate = desired_rate + ground_correction;
         total_target = camera_yaw_hold.relative_target_deg;
         big_target += compensation;
-        big_spin_speed_ff = CameraYawBigFeedforward(camera_yaw_hold.speed_feedforward_dps,
-            input_step / elapsed_s, small_position);
-        const float residual = CameraYawSmallResidual(input_step / elapsed_s,
-            camera_yaw_hold.speed_feedforward_dps, big_yaw->measure.speed_aps);
-        const float blend = dt / (CAMERA_SMALL_YAW_RESIDUAL_FILTER_S + dt);
+        big_spin_speed_ff = CameraYawBigFeedforwardWithTuning(camera_yaw_hold.speed_feedforward_dps,
+            corrected_world_rate, small_position, big_speed_limit,
+            remote_tracking ? CAMERA_REMOTE_BIG_YAW_RECENTER_KP : CAMERA_BIG_YAW_RECENTER_KP,
+            remote_tracking ? CAMERA_REMOTE_BIG_YAW_RECENTER_MAX_DPS : CAMERA_BIG_YAW_RECENTER_MAX_DPS);
+        const float residual = CameraYawSmallResidualWithLimit(corrected_world_rate,
+            camera_yaw_hold.speed_feedforward_dps, big_yaw->measure.speed_aps,
+            remote_tracking ? CAMERA_REMOTE_SMALL_YAW_RESIDUAL_MAX_DPS : CAMERA_SMALL_YAW_RESIDUAL_MAX_DPS);
+        const float blend = dt / (residual_filter_s + dt);
         small_spin_speed_ff += blend * (residual - small_spin_speed_ff);
         // Apply the soft-boundary taper AFTER filtering so an old outward
         // command cannot remain at the boundary. Inward motion stays available.
@@ -482,13 +520,14 @@ static void CoordinateYaw(float dt, float elapsed_s, uint8_t scan_input)
     }
     else
     {
+        remote_ground_feedback = (CameraYawGroundFeedback){0};
         big_spin_speed_ff = 0.0f;
         small_spin_speed_ff = 0.0f;
     }
     small_yaw->motor_controller.angle_PID.MaxOut =
         GIMBAL_SMALL_YAW_MAX_SPEED_DPS - fabsf(small_spin_speed_ff);
     big_yaw->motor_controller.angle_PID.MaxOut =
-        GIMBAL_BIG_YAW_MAX_SPEED_DPS - fabsf(big_spin_speed_ff);
+        big_speed_limit - fabsf(big_spin_speed_ff);
     yaw_brake_remaining_s = fmaxf(0.0f, yaw_brake_remaining_s - dt);
     if (fabsf(input_step) > 0.0001f)
     {
@@ -530,11 +569,11 @@ static void CoordinateYaw(float dt, float elapsed_s, uint8_t scan_input)
     const float boundary = small_position >= 0.0f ? soft_max : -soft_min;
     // Increase takeover smoothly as the measured small joint approaches a limit.
     const float takeover = YawClamp(small_abs / boundary, 0.0f, 1.0f);
-    const float rate = camera_yaw_hold.tracking ? GIMBAL_BIG_YAW_MAX_SPEED_DPS :
+    const float rate = camera_yaw_hold.tracking ? big_speed_limit :
         yaw_manual_moving ? GIMBAL_BIG_YAW_FOLLOW_RATE_DPS + takeover *
         fmaxf(0.0f, GIMBAL_MANUAL_YAW_RATE_DPS - GIMBAL_BIG_YAW_FOLLOW_RATE_DPS) :
         (yaw_brake_remaining_s > 0.0f ? 0.0f : GIMBAL_YAW_RECENTER_RATE_DPS);
-    const float big_step = fminf(rate, GIMBAL_BIG_YAW_MAX_SPEED_DPS) * dt;
+    const float big_step = fminf(rate, big_speed_limit) * dt;
     big_target += YawClamp(desired_big - big_target, -big_step, big_step);
     big_target = YawClamp(big_target, big_position - GIMBAL_BIG_YAW_TARGET_LEAD_DEG,
                                      big_position + GIMBAL_BIG_YAW_TARGET_LEAD_DEG);
@@ -679,7 +718,7 @@ void GimbalTask(void)
             camera_yaw_hold = (CameraYawHold){0};
             big_spin_speed_ff = 0.0f;
             small_spin_speed_ff = 0.0f;
-            big_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_BIG_YAW_MAX_SPEED_DPS;
+            big_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_BIG_YAW_HOME_MAX_SPEED_DPS;
             small_yaw->motor_controller.angle_PID.MaxOut = GIMBAL_SMALL_YAW_HOME_MAX_SPEED_DPS;
             big_target = BigZeroTarget();
             small_target = 0.0f;

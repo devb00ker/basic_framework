@@ -5,20 +5,11 @@
 #include "chassis_tuning.h"
 #include "power_limit_math.h"
 
-#define TORQUE_COEF 0.0003662109375f        // (20/16384)*(0.3), 电机转矩系数，与电流和转矩相关
-#define POWER_COEF 187.0f / 3591.0f / 9.55f // 电机机械功率系数，与力矩和转速相关，注意框架中速度单位为aps
-const float K1[4] = {1.23e-07, 1.23e-07, 1.23e-07, 1.23e-07};
-const float K2[4] = {1.453e-07, 1.453e-07, 1.453e-07, 1.453e-07};
-const float constant[4] = {4.081f, 4.081f, 4.081f, 4.081f};
-
 static uint8_t idx = 0; // register idx,是该文件的全局电机索引,在注册时使用
 /* DJI电机的实例,此处仅保存指针,内存的分配将通过电机实例初始化时通过malloc()进行 */
 static DJIMotorInstance* dji_motor_instance[DJI_MOTOR_CNT] = {NULL}; // 会在control任务中遍历该指针数组进行pid计算
-static float initial_torque[4]; // 电机输出轴实际转矩，单位N·m
-static float A, B, C; // 测试用
-static float power_control_out[4], initial_give_power[4]; // 电机输出功率
-static float chassis_max_power = CHASSIS_DEFAULT_POWER_W, initial_total_power = 0.0f;
-static float current_p;
+static float chassis_max_power = CHASSIS_REMOTE_MAX_POWER_W;
+static uint8_t power_control_remote_mode = 0U;
 volatile PowerControl_Debug_s power_control_debug;
 /**
  * @brief 由于DJI电机发送以四个一组的形式进行,故对其进行特殊处理,用6个(2can*3group)can_instance专门负责发送
@@ -72,8 +63,20 @@ static uint8_t sender_enable_flag[6] = {0};
  */
 void SetPowerLimit(float power_limit)
 {
-    chassis_max_power = isfinite(power_limit) && power_limit > 0.0f &&
-                        power_limit <= CHASSIS_MAX_ACCEPTED_POWER_W ? power_limit : CHASSIS_DEFAULT_POWER_W;
+    const uint8_t valid = isfinite(power_limit) && power_limit > 0.0f &&
+                           power_limit <= CHASSIS_MAX_ACCEPTED_POWER_W;
+    if (power_control_remote_mode)
+        chassis_max_power = valid ? fminf(power_limit, CHASSIS_REMOTE_MAX_POWER_W) :
+                                   CHASSIS_REMOTE_MAX_POWER_W;
+    else
+        chassis_max_power = valid ? power_limit : CHASSIS_DEFAULT_POWER_W;
+}
+
+void SetPowerControlRemoteMode(uint8_t remote_mode)
+{
+    power_control_remote_mode = remote_mode ? 1U : 0U;
+    if (power_control_remote_mode)
+        chassis_max_power = fminf(chassis_max_power, CHASSIS_REMOTE_MAX_POWER_W);
 }
 
 uint32_t PowerControlFeedbackFaultMask(void)
@@ -201,6 +204,7 @@ static void DecodeDJIMotor(CANInstance* _instance)
     measure->last_ecd = measure->ecd;
     measure->ecd = ((uint16_t)rxbuff[0]) << 8 | rxbuff[1];
     measure->angle_single_round = ECD_ANGLE_COEF_DJI * (float)measure->ecd;
+    measure->raw_speed_rpm=(int16_t)((uint16_t)rxbuff[2]<<8 | rxbuff[3]);
     measure->speed_aps = (1.0f - SPEED_SMOOTH_COEF) * measure->speed_aps +
         RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)((int16_t)(rxbuff[2] << 8 | rxbuff[3]));
     measure->real_current = (1.0f - CURRENT_SMOOTH_COEF) * measure->real_current +
@@ -278,12 +282,17 @@ void PowerControl()
     DJI_Motor_Measure_s* measure; // 电机测量值
     float pid_measure, pid_ref; // 电机PID测量值和设定值
 
-    initial_total_power = 0.0f; //预估总功率
+    float request[4] = {0}, rpm[4] = {0}, power_control_out[4] = {0};
+    float integral_before[4] = {0}, requested_w, applied_w;
+    uint8_t active_mask = 0;
     const uint32_t feedback_fault = PowerControlFeedbackFaultMask();
     power_control_debug.tick_ms = HAL_GetTick();
     power_control_debug.feedback_fault_mask = feedback_fault;
     power_control_debug.saturated_mask = 0;
     power_control_debug.budget_w = chassis_max_power;
+    power_control_debug.power_limit_enabled = !power_control_remote_mode || CHASSIS_POWER_LIMIT_ENABLE;
+    power_control_debug.allocation_algorithm = power_control_remote_mode ?
+        (CHASSIS_POWER_LIMIT_ENABLE ? 2U : 0U) : 1U;
 
     // 遍历所有电机实例,进行串级PID的计算并设置发送报文的值
     for (size_t i = 0; i < idx; ++i) // idx实际上是4个
@@ -301,10 +310,10 @@ void PowerControl()
         if (feedback_fault || motor->stop_flag == MOTOR_STOP || !isfinite(pid_ref))
         {
             ClearWheelPID(&motor_controller->speed_PID);
-            initial_torque[i] = initial_give_power[i] = power_control_out[i] = 0.0f;
             power_control_debug.pid_current[i] = 0.0f;
             continue;
         }
+        integral_before[i] = motor_controller->speed_PID.Iout;
         if (motor_setting->motor_reverse_flag == MOTOR_DIRECTION_REVERSE)
             pid_ref *= -1; // 设置反转
 
@@ -325,63 +334,73 @@ void PowerControl()
             // 更新pid_ref进入下一个环
             pid_ref = PIDCalculate(&motor_controller->speed_PID, pid_measure, pid_ref);
 
-            initial_torque[i] = pid_ref;//目标输出
-            power_control_out[i] = pid_ref;//估算 模型消耗功率
-            A = K1[i] * initial_torque[i] * initial_torque[i];
-            B = K2[i] * pid_measure * pid_measure;
-            C = POWER_COEF * pid_measure * initial_torque[i] * TORQUE_COEF;
-            initial_give_power[i] = A + B + C + constant[i];
         }
 
         if (motor_setting->feedback_reverse_flag == FEEDBACK_DIRECTION_REVERSE)
             pid_ref *= -1;
 
-        // 获取最终输出
-        power_control_out[i] = pid_ref;//若 未超功率则用当前的
-        power_control_debug.pid_current[i] = pid_ref;
-    }
-    for (uint8_t i = 0; i < idx; i++) //累加底盘电机功率
-    {
-        if (initial_give_power[i] < 0)
+        /* Model and CAN current share the physical motor coordinate. The yaw
+         * transform / wheel motor reversal must not be applied a second time. */
+        if (!isfinite(pid_ref))
         {
+            ClearWheelPID(&motor_controller->speed_PID);
+            power_control_debug.pid_current[i] = 0.0f;
             continue;
         }
-        initial_total_power += initial_give_power[i];
+        request[i] = pid_ref;
+        rpm[i] = measure->speed_aps / 6.0f;
+        active_mask |= (uint8_t)(1U << i);
+        power_control_debug.pid_current[i] = pid_ref;
     }
-    current_p=initial_total_power;
-    power_control_debug.estimated_requested_w = current_p;
-    power_control_debug.allocation_ratio = current_p > chassis_max_power ? chassis_max_power / current_p : 1.0f;
-    if (current_p > chassis_max_power) //若大于 限制功率 先缩目标功率 再根据功率方程反推出此时允许的输出力矩/电流
+    if (!power_control_remote_mode)
     {
-        float ratio = chassis_max_power / current_p; // 根据允许的最大功率进行放缩
-        for (uint8_t i = 0; i < idx; i++)
-        {
-            motor = dji_motor_instance[i];
-            measure = &motor->measure;
-            pid_measure = measure->speed_aps / 6.0f; // 电机的速度单位是度每秒,转换为rpm
-            initial_give_power[i] *= ratio;
-            if (initial_give_power[i] < 0) // 功率小于零，表明依靠发电减速，因此不算入功率统计
-            {
-                continue;
-            }
-            float a = K1[i];
-            float b = TORQUE_COEF * POWER_COEF * pid_measure;
-            float c = K2[i] * pid_measure * pid_measure - initial_give_power[i] + constant[i];
-            power_control_out[i] = PowerLimitCurrent(power_control_out[i], a, b, c);
-        }
+        power_control_debug.allocation_ratio = ChassisLegacyLimitPower(request, rpm, active_mask,
+            chassis_max_power, power_control_out, &requested_w, &applied_w);
     }
+#if CHASSIS_POWER_LIMIT_ENABLE
+    else
+    {
+        power_control_debug.allocation_ratio = ChassisLimitPower(request, rpm, active_mask,
+            chassis_max_power, power_control_out, &requested_w, &applied_w);
+    }
+#else
+    else
+    {
+        for (unsigned i = 0; i < idx; ++i)
+            power_control_out[i] = fminf(CHASSIS_WHEEL_CURRENT_LIMIT,
+                                       fmaxf(-CHASSIS_WHEEL_CURRENT_LIMIT, request[i]));
+        requested_w = ChassisScaledModelPower(power_control_out, rpm, active_mask, 1.0f);
+        power_control_debug.allocation_ratio = 1.0f;
+        applied_w = requested_w;
+    }
+#endif
+    power_control_debug.estimated_requested_w = requested_w;
+    power_control_debug.estimated_allocated_w = applied_w;
 
     for (uint8_t i = 0; i < idx; i++)
     {
         motor = dji_motor_instance[i];
         if (!isfinite(power_control_out[i]))
             power_control_out[i] = 0.0f;
-        power_control_out[i] = fminf(15000.0f, fmaxf(-15000.0f, power_control_out[i]));
+        power_control_out[i] = fminf(CHASSIS_WHEEL_CURRENT_LIMIT,
+                                   fmaxf(-CHASSIS_WHEEL_CURRENT_LIMIT, power_control_out[i]));
         set = (int16_t)power_control_out[i];
         power_control_debug.applied_current[i] = motor->stop_flag == MOTOR_STOP ? 0.0f : set;
         if (fabsf(power_control_debug.pid_current[i]) >= motor->motor_controller.speed_PID.MaxOut - 1.0f ||
             fabsf(power_control_debug.pid_current[i] - power_control_debug.applied_current[i]) > 1.0f)
+        {
             power_control_debug.saturated_mask |= 1U << i;
+            /* Infantry's conditional integration, adapted to this dt-aware,
+             * optionally trapezoidal PID: undo only new outward integration. */
+            PIDInstance *pid = &motor->motor_controller.speed_PID;
+            if (power_control_remote_mode && CHASSIS_POWER_LIMIT_ENABLE &&
+                (pid->Iout - integral_before[i]) * pid->Err > 0.0f &&
+                pid->Err * pid->Output > 0.0f)
+            {
+                pid->Iout = integral_before[i];
+                pid->ITerm = pid->Last_ITerm = 0.0f;
+            }
+        }
         group = motor->sender_group;
         num = motor->message_num;
         sender_assignment[group].tx_buff[2 * num] = (uint8_t)(set >> 8); // 低八位
@@ -390,7 +409,13 @@ void PowerControl()
         // 若该电机处于停止状态,直接将buff置零
         if (motor->stop_flag == MOTOR_STOP)
             memset(sender_assignment[group].tx_buff + 2 * num, 0, sizeof(uint16_t));
+        power_control_out[i] = power_control_debug.applied_current[i];
     }
+    /* Honest final estimate after CAN integer truncation; a fraction of a watt
+     * of quantization error is separate from the much larger model error. */
+    power_control_debug.estimated_applied_w =
+        power_control_remote_mode ? ChassisScaledModelPower(power_control_out, rpm, active_mask, 1.0f) :
+        ChassisLegacyScaledModelPower(power_control_out, rpm, active_mask);
 
     // 遍历flag,检查是否要发送这一帧报文
     for (size_t i = 0; i < 6; ++i)

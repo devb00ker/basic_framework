@@ -135,6 +135,14 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle);
  */
 uint8_t RemoteControlIsOnline();
 
+/* Atomic live operator state for final actuator permission checks. Generation
+ * changes on mode/Pause transitions, RC loss and reinitialization. */
+typedef struct {
+    uint32_t generation;
+    uint8_t online, mode, pause, custom_left, switch_right;
+} RemoteControlSnapshot;
+void RemoteControlGetSnapshot(RemoteControlSnapshot *snapshot);
+
 /* 调试观察量：最近帧头匹配候选帧（可能CRC失败）、CRC和有效通道值 */
 extern volatile uint32_t vt03_valid_frame_count;
 extern volatile uint32_t vt03_crc_error_count;

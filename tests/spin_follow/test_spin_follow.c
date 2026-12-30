@@ -5,75 +5,26 @@
 #include "camera_yaw_hold.h"
 
 static void near(float a, float b) { assert(isfinite(a) && fabsf(a-b) < 0.0001f); }
-static void run_load(CameraSpinGovernor *s, float load, unsigned steps)
-{
-    for (unsigned i = 0; i < steps; ++i) {
-        float scale = CameraSpinUpdate(s, load, 0.005f);
-        assert(scale >= CHASSIS_CAMERA_SPIN_MIN_SCALE - 0.00001f);
-        assert(scale <= CHASSIS_CAMERA_SPIN_MAX_SCALE + 0.00001f);
-    }
-}
-
 int main(void)
 {
-    CameraSpinGovernor spin = {0};
-    // A stable spin must hold its target for a minute, not creep toward a speed
-    // that triggers overload and then repeatedly decelerate.
-    run_load(&spin, 0.7f, 12000);
-    near(spin.scale, CHASSIS_CAMERA_SPIN_START_SCALE);
-    // Reproduce the second capture: 62% command and 93--94% load must recover
-    // after the dwell, rather than remain trapped below the nominal target.
-    CameraSpinGovernor stuck = {.scale=0.62f, .filtered_load=0.94f};
-    run_load(&stuck, 0.94f, 100);
-    near(stuck.scale, 0.62f);
-    run_load(&stuck, 0.94f, 600);
-    near(stuck.scale, CHASSIS_CAMERA_SPIN_MAX_SCALE);
-    CameraSpinGovernor deadband = {.scale=0.62f, .filtered_load=0.99f};
-    run_load(&deadband, 0.99f, 1000);
-    near(deadband.scale, 0.62f);
-    assert(!deadband.reducing);
-
-    // Full nominal command is unchanged; only startup acceleration is gentler.
-    const float nominal = 31667.0f * CHASSIS_CAMERA_SPIN_START_SCALE;
+    const float nominal = ChassisRemoteSpinInput(77.5f,414.5f,0);
+    // No fixed 70% ceiling or load governor; invalid feedback still stops spin.
+    for (unsigned i=0;i<12000;++i) near(ChassisRemoteSpinInput(77.5f,414.5f,100),nominal);
+    near(ChassisRemoteSpinInput(77.5f,414.5f,-1),0);
+    near(ChassisRemoteSpinInput(77.5f,414.5f,NAN),0);
+    near(ChassisRemoteSpinInput(77.5f,0,0),0);
     for (int sign=-1; sign<=1; sign+=2) {
         float ramp = 0;
         for (unsigned i=0; i<200; ++i)
             ramp = ChassisSpinSlew(ramp, sign*nominal, 1, 0.005f);
-        near(ramp, sign*11000.0f);
-        for (unsigned i=0; i<210; ++i)
+        near(ramp, sign*22000.0f);
+        for (unsigned i=0; i<800; ++i)
             ramp = ChassisSpinSlew(ramp, sign*nominal, 1, 0.005f);
         near(ramp, sign*nominal);
         float next = ChassisSpinSlew(ramp, 0, 0, 0.005f);
         assert(fabsf(ramp-next) > CHASSIS_CAMERA_SPIN_ACCEL_SLEW*0.005f);
         assert(fabsf(next) < fabsf(ramp));
     }
-    assert(!spin.reducing);
-
-    // The measured 9.82-degree error is 1.403 times its reference. A SHORT
-    // excursion of that magnitude is rejected; persistence still reduces spin.
-    for (unsigned pulse = 0; pulse < 8; ++pulse) {
-        run_load(&spin, 9.82f / 7.0f, 30);
-        run_load(&spin, 0.7f, 600);
-        near(spin.scale, CHASSIS_CAMERA_SPIN_START_SCALE);
-    }
-    run_load(&spin, 1.2f, 400);
-    assert(spin.scale < CHASSIS_CAMERA_SPIN_START_SCALE);
-    assert(spin.reducing);
-    run_load(&spin, 1.2f, 2000);
-    near(spin.scale, CHASSIS_CAMERA_SPIN_MIN_SCALE);
-    float reduced = spin.scale;
-    run_load(&spin, 0.7f, 50);
-    assert(spin.scale <= reduced + 0.0001f); // No immediate recovery.
-    run_load(&spin, 0.7f, 1600);
-    near(spin.scale, CHASSIS_CAMERA_SPIN_START_SCALE);
-    // A large raw excursion must not wait for filtering/dwell.
-    float before = spin.scale;
-    CameraSpinUpdate(&spin, 1.6f, 0.005f);
-    assert(spin.reducing && spin.scale < before);
-    near(CameraSpinUpdate(&spin, -1.0f, 0.005f), 0.0f);
-    near(CameraSpinUpdate(&spin, NAN, 0.005f), 0.0f);
-    near(CameraSpinUpdate(&spin, 0.7f, 0.0f), 0.0f);
-    near(CameraSpinUpdate(&spin, 0.7f, NAN), 0.0f);
 
     // Replay representative measured big-axis lag and overrun: the residual
     // gives the small axis exactly the velocity missing from world pointing.
@@ -92,8 +43,10 @@ int main(void)
     near(CameraYawBigFeedforward(170, 0, 12), 194);
     near(CameraYawBigFeedforward(-170, 45, 0), -125);
     const float big_ff_limit = GIMBAL_BIG_YAW_MAX_SPEED_DPS - CAMERA_YAW_CORRECTION_RESERVE_DPS;
-    near(CameraYawBigFeedforward(-230, -90, -28.3f), -big_ff_limit);
-    near(CameraYawBigFeedforward(230, 90, 28.3f), big_ff_limit);
+    near(CameraYawBigFeedforward(-430, -90, -28.3f), -big_ff_limit);
+    near(CameraYawBigFeedforward(430, 90, 28.3f), big_ff_limit);
+    near(CameraYawBigFeedforward(-345.5612f,0,0),-345.5612f);
+    near(CameraYawBigFeedforward(-345.5612f,-90,0),-435.5612f);
     // Latest capture: -198.19 dps counterspin and a joint near its CW end.
     // The old 230 dps budget clipped this; leave room for the full recenter.
     near(CameraYawBigFeedforward(-198.19f, 0, -28.95f), -248.19f);
@@ -106,7 +59,7 @@ int main(void)
     }
     CameraYawHoldStep(&hold, 0, 0, 0, 0, 0.005f);
     assert(!hold.tracking && hold.speed_feedforward_dps == 0);
-    for (int rate=-260; rate<=260; ++rate) {
+    for (int rate=-(int)big_ff_limit; rate<=(int)big_ff_limit; ++rate) {
         float correction = GIMBAL_BIG_YAW_MAX_SPEED_DPS-fabsf((float)rate);
         assert(fabsf(rate+correction) <= GIMBAL_BIG_YAW_MAX_SPEED_DPS);
         assert(fabsf(rate-correction) <= GIMBAL_BIG_YAW_MAX_SPEED_DPS);
@@ -139,6 +92,21 @@ int main(void)
         assert(fabsf(rate+correction) <= GIMBAL_SMALL_YAW_MAX_SPEED_DPS);
         assert(fabsf(rate-correction) <= GIMBAL_SMALL_YAW_MAX_SPEED_DPS);
     }
-    puts("PASS: fixed target, 62%/94%-load recovery, startup ramp, overload protection, paired-axis recentering, velocity budgets and soft endpoints.");
+    near(CameraYawBigFeedforwardWithLimit(-751.51f,-90,-10,GIMBAL_REMOTE_BIG_YAW_MAX_SPEED_DPS),-861.51f);
+    near(CameraYawBigFeedforward(-751.51f,-90,-10),-460);
+    CameraYawGroundFeedback feedback={0};
+    near(CameraYawGroundFeedbackStep(&feedback,1,0,0,0,0.005f),0);
+    near(CameraYawGroundFeedbackStep(&feedback,1,0,100,0,0.005f),35);
+    near(CameraYawGroundFeedbackStep(&feedback,1,0,-100,0,0.005f),-35);
+    CameraYawGroundFeedbackStep(&feedback,0,0,100,0,0.005f);
+    assert(!feedback.valid && feedback.correction_dps==0 && feedback.measured_rate_dps==0);
+    for (unsigned i=0;i<1000;++i)
+        CameraYawGroundFeedbackStep(&feedback,1,(float)i*0.1f,0,20,0.005f);
+    assert(fabsf(feedback.correction_dps)<0.001f); /* Do not oppose steady manual aim. */
+    CameraYawGroundFeedbackStep(&feedback,1,NAN,0,0,0.005f);assert(!feedback.valid);
+    CameraYawGroundFeedbackStep(&feedback,1,0,0,0,0.005f);
+    CameraYawGroundFeedbackStep(&feedback,1,100,0,0,0.005f);assert(!feedback.valid);
+    CameraYawGroundFeedbackStep(&feedback,1,0,0,0,0);assert(!feedback.valid);
+    puts("PASS: wheel-derived spin, RC-only bounded ground PD/manual-rate tracking/reset, original navigation yaw math and joint endpoints.");
     return 0;
 }

@@ -35,6 +35,7 @@ typedef struct
     uint16_t ecd;             // 0-8191,刻度总共有8192格
     float angle_single_round; // 单圈角度
     float speed_aps;          // 角速度,单位为:度/秒
+    int16_t raw_speed_rpm;    // Latest unfiltered CAN RPM, in native motor polarity.
     int16_t real_current;     // 实际电流
     uint8_t temperature;      // 温度 Celsius
 
@@ -46,7 +47,7 @@ typedef struct
  * @brief DJI intelligent motor typedef
  *
  */
-typedef struct
+typedef struct DJIMotorInstance
 {
     DJI_Motor_Measure_s measure;            // 电机测量值
     Motor_Control_Setting_s motor_settings; // 电机设置
@@ -64,6 +65,9 @@ typedef struct
     uint32_t feed_cnt;
     uint32_t last_feedback_ms; // HAL tick of the most recent decoded CAN feedback frame
     float dt;
+    /* Optional final RAW-current guard/override, installed before tasks start.
+     * NULL preserves normal motor behavior; MOTOR_STOP always wins. */
+    float (*output_filter)(struct DJIMotorInstance *motor,float raw_current);
 } DJIMotorInstance;
 
 /**

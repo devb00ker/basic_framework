@@ -1,5 +1,7 @@
 # Spin following regression
 
+2026-12-26: remote spin uses 63000×70% legacy units (about 5.99937 rad/s), with a 22000/s startup slew; navigation keeps its prior limit. Shared running yaw budget is 500 deg/s with a 40 deg/s correction reserve, and startup/homing remains 300 deg/s. The production GimbalTask integration in tests/gimbal_scan also covers remote ground hold/manual yaw at ±343.739 deg/s base rotation. These are software budgets and ideal-model checks, not measured loaded motor capabilities.
+
 Run from the repository root with host GCC:
 
 ```powershell
@@ -9,18 +11,14 @@ gcc -std=c11 -Wall -Wextra -Werror -Itests/spin_follow/stubs -Imodules/algorithm
 & "$env:TEMP/big_yaw_speed_test.exe"
 ```
 
-Exercises production math for holding a nominal spin target, brief and sustained
-overload, immediate severe-load reduction, delayed recovery, invalid feedback,
-two-axis velocity compensation and endpoint tapering. Sample magnitudes come
-from the 2026-12-05 observation; pulse duration is a synthetic regression case,
-not reconstructed from the 1 Hz telemetry. Motor response and stable pointing
-still require operator-controlled chassis testing.
-
-The second capture adds a 62% spin-command / 94% load recovery regression,
-positive/negative startup ramp checks, and a paired-axis model with a delayed
-big-axis speed response. The model checks direction and combined velocity;
-it does not predict actual motor settling time or guarantee successful recovery
-at the nominal speed under a real load.
+Current RC spin derives its target from the retained 9000rpm wheel bound and
+vehicle geometry. Finite high yaw load no longer derates the chassis; invalid
+feedback still vetoes spin and the existing acceleration ramp remains. Tests
+cover these behaviors, RC 1000dps versus navigation 500dps yaw speed budgets,
+paired-axis residual compensation, endpoint tapering and delayed big-axis
+response. The separate GimbalTask ideal-response regression tracks +/-751.506dps
+base rotation plus +/-90dps manual aim, without changing navigation/home limits.
+These models do not prove real motor settling, available torque or attainable speed.
 
 The v4 regression links the production PID with a 1 ms time stub. It checks
 integration limits in both directions, output saturation, reset at spin exit

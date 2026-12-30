@@ -126,8 +126,9 @@ static void RemoteControlSet()
     int16_t stick_y = rc_data[TEMP].rc.rocker_l1;
     if (stick_x >= -CHASSIS_STICK_DEADBAND && stick_x <= CHASSIS_STICK_DEADBAND) stick_x = 0;
     if (stick_y >= -CHASSIS_STICK_DEADBAND && stick_y <= CHASSIS_STICK_DEADBAND) stick_y = 0;
-    chassis_cmd_send.vx = (CHASSIS_REMOTE_MAX_INPUT / 660.0f) * (float)stick_x;
-    chassis_cmd_send.vy = -(CHASSIS_REMOTE_MAX_INPUT / 660.0f) * (float)stick_y;
+    const float stick_gain = ChassisRemoteFullStickInput(RADIUS_WHEEL) / 660.0f;
+    chassis_cmd_send.vx = stick_gain * (float)stick_x;
+    chassis_cmd_send.vy = -stick_gain * (float)stick_y;
     ChassisRemoteTranslation(&chassis_cmd_send.vx, &chassis_cmd_send.vy);
 
     /* 当前版本禁用自瞄，云台始终由右摇杆手动控制。 */

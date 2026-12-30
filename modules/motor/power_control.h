@@ -39,12 +39,19 @@ void PowerControl(void);
  * @param power_limit 功率限制值
  */
 void SetPowerLimit(float power_limit);
+/* RC selects new 95W common scaling; navigation retains pre-2026-12-30
+ * referee/buffer budgets and the original per-wheel watt allocator. */
+void SetPowerControlRemoteMode(uint8_t remote_mode);
 /* 按PowerControlInit注册顺序：bit0 LF、bit1 RF、bit2 LB、bit3 RB。 */
 uint32_t PowerControlFeedbackFaultMask(void);
 typedef struct
 {
     uint32_t tick_ms, feedback_fault_mask, saturated_mask;
-    float budget_w, estimated_requested_w, allocation_ratio;
+    uint32_t power_limit_enabled; /* 0: budget_w is diagnostic only, no watt-based output derating. */
+    uint32_t allocation_algorithm; /* 0: RC test bypass, 1: legacy navigation, 2: RC common scaling. */
+    float budget_w, estimated_requested_w, allocation_ratio; /* RC: current scale; legacy nav: watt ratio. */
+    float estimated_allocated_w; /* Float allocation before CAN quantization. */
+    float estimated_applied_w; /* Model of final integer CAN currents, not measured input watts. */
     float target_rpm[4], actual_rpm[4], error_rpm[4];
     float pid_current[4], applied_current[4]; /* CAN原始电流指令，非安培 */
 } PowerControl_Debug_s;

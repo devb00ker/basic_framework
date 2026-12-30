@@ -135,6 +135,7 @@ static void DecodeDJIMotor(CANInstance *_instance)
     measure->last_ecd = measure->ecd;
     measure->ecd = ((uint16_t)rxbuff[0]) << 8 | rxbuff[1];
     measure->angle_single_round = ECD_ANGLE_COEF_DJI * (float)measure->ecd;//8192->360当前刻度对应的角度
+    measure->raw_speed_rpm=(int16_t)((uint16_t)rxbuff[2]<<8 | rxbuff[3]);
     measure->speed_aps = (1.0f - SPEED_SMOOTH_COEF) * measure->speed_aps +
                          RPM_2_ANGLE_PER_SEC * SPEED_SMOOTH_COEF * (float)((int16_t)(rxbuff[2] << 8 | rxbuff[3]));//度每秒 一阶低通滤波（也叫指数滑动平均滤波 / EMA）
     measure->real_current = (1.0f - CURRENT_SMOOTH_COEF) * measure->real_current +
@@ -291,7 +292,7 @@ void DJIMotorControl()
             pid_ref *= -1;
 
         // 获取最终输出
-        set = (int16_t)pid_ref;
+        set = motor->output_filter && !isfinite(pid_ref) ? 0 : (int16_t)pid_ref;
 
         // 分组填入发送数据
         group = motor->sender_group;
@@ -309,6 +310,18 @@ void DJIMotorControl()
     {
         if (sender_enable_flag[i])
         {
+            /* Recheck an application's bounded current override immediately
+             * before transmitting the group, after all ordinary PID work. */
+            for (uint8_t m=0;m<idx;++m) {
+                DJIMotorInstance *filtered=dji_motor_instance[m];
+                if (filtered->sender_group!=i || !filtered->output_filter) continue;
+                uint8_t *slot=sender_assignment[i].tx_buff+2u*filtered->message_num;
+                const int16_t normal=(int16_t)((uint16_t)slot[0]<<8 | slot[1]);
+                const float guarded=filtered->output_filter(filtered,(float)normal);
+                const int16_t output=filtered->stop_flag==MOTOR_STOP || !isfinite(guarded) ?
+                    0 : (int16_t)fmaxf(-16384.0f,fminf(16384.0f,guarded));
+                slot[0]=(uint8_t)((uint16_t)output>>8);slot[1]=(uint8_t)output;
+            }
             CANTransmit(&sender_assignment[i], 1);
         }
     }

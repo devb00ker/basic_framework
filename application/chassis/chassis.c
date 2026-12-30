@@ -54,10 +54,12 @@ static float sin_theta, cos_theta;
 static float vx, vy, wz;//正向解算 出的底盘姿态
 volatile Chassis_Debug_s chassis_debug;
 static float ramp_vx, ramp_vy, ramp_wz;
-static CameraSpinGovernor camera_spin_governor;
 static uint32_t chassis_last_tick;
 static float power_budget_w = CHASSIS_DEFAULT_POWER_W;
+static float remote_power_budget_w = CHASSIS_REMOTE_MAX_POWER_W;
+static float navigation_power_budget_w = CHASSIS_DEFAULT_POWER_W;
 static float last_valid_limit_w = CHASSIS_DEFAULT_POWER_W;
+static float remote_last_valid_limit_w = CHASSIS_REMOTE_MAX_POWER_W;
 static uint32_t heading_log_tick;
 static uint32_t spin_status_tick;
 
@@ -121,7 +123,7 @@ void ChassisInit()
 static void Calculate()
 {
     float t[4], r[4], wheel[4], translation_scale;
-    float wheel_limit = CHASSIS_WHEEL_MAX_RPM;
+    float wheel_limit = CHASSIS_REMOTE_WHEEL_MAX_RPM;
 #ifdef CBOARD_USB_NAVIGATION
     if (chassis_cmd_recv.body_velocity_si)
     {
@@ -171,11 +173,24 @@ static void LimitChassisOutput()
                        ref.limit_w > 0 && ref.limit_w <= CHASSIS_MAX_ACCEPTED_POWER_W;
     int power_fresh = PowerDataFresh(now, ref.power_tick, ref.power_seen, CHASSIS_POWER_TIMEOUT_MS) &&
                       isfinite(ref.measured_w) && ref.measured_w >= 0.0f;
-    if (status_fresh) last_valid_limit_w = ref.limit_w;
-    float base = status_fresh ? ref.limit_w : fminf(CHASSIS_DEFAULT_POWER_W, last_valid_limit_w);
+    if (status_fresh)
+    {
+        last_valid_limit_w = ref.limit_w;
+        remote_last_valid_limit_w = fminf(ref.limit_w, CHASSIS_REMOTE_MAX_POWER_W);
+    }
+    /* Navigation exactly retains the original valid-referee / 40W fallback
+     * selection. Today's 95W and fallback changes apply only to RC. */
+    const uint8_t remote_mode = chassis_cmd_recv.chassis_mode != CHASSIS_NAVIGATION &&
+                                chassis_cmd_recv.chassis_mode != CHASSIS_ZERO_FORCE;
+    float base = remote_mode ? remote_last_valid_limit_w :
+        (status_fresh ? ref.limit_w : fminf(CHASSIS_DEFAULT_POWER_W, last_valid_limit_w));
     float target = PowerBudget(base, ref.buffer_j, status_fresh && power_fresh,
                                CHASSIS_BUFFER_FULL_J, CHASSIS_BUFFER_MIN_RATIO);
-    power_budget_w = PowerBudgetSlew(power_budget_w, target, CHASSIS_POWER_RISE_WPS, chassis_debug.dt_s);
+    float *mode_budget = remote_mode ? &remote_power_budget_w : &navigation_power_budget_w;
+    *mode_budget = PowerBudgetSlew(*mode_budget, target, CHASSIS_POWER_RISE_WPS, chassis_debug.dt_s);
+    power_budget_w = *mode_budget;
+    /* Separate control algorithms and budgets across the runtime modes. */
+    SetPowerControlRemoteMode(remote_mode);
     SetPowerLimit(power_budget_w);
     chassis_debug.referee_status_fresh = status_fresh;
     chassis_debug.referee_power_fresh = power_fresh;
@@ -185,7 +200,9 @@ static void LimitChassisOutput()
     chassis_debug.buffer_j = ref.buffer_j;
 
     float wheel[4] = {vt_lf, vt_rf, vt_lb, vt_rb};
-    chassis_debug.wheel_scale = ChassisScaleWheels(wheel, CHASSIS_WHEEL_MAX_RPM);
+    const float wheel_limit = chassis_cmd_recv.body_velocity_si ?
+        CHASSIS_WHEEL_MAX_RPM : CHASSIS_REMOTE_WHEEL_MAX_RPM;
+    chassis_debug.wheel_scale = ChassisScaleWheels(wheel, wheel_limit);
     vt_lf = wheel[0]; vt_rf = wheel[1]; vt_lb = wheel[2]; vt_rb = wheel[3];
     for (unsigned i = 0; i < 4; ++i)
         chassis_debug.wheel_ref_rpm[i] = wheel[i];
@@ -268,9 +285,6 @@ void ChassisTask()
         DJIMotorEnable(motor_rb);
     }
 
-    if (chassis_cmd_recv.chassis_mode != CHASSIS_ROTATE)
-        camera_spin_governor = (CameraSpinGovernor){0};
-
     // 根据控制模式设定旋转速度
     switch (chassis_cmd_recv.chassis_mode)
     {
@@ -283,15 +297,16 @@ void ChassisTask()
         /* Keep the Jetson-provided SI angular rate. */
         break;
     case CHASSIS_ROTATE:
-        chassis_cmd_recv.wz = CHASSIS_ROTATE_WZ *
-            CameraSpinUpdate(&camera_spin_governor, chassis_cmd_recv.camera_yaw_load, dt);
+        chassis_cmd_recv.wz = ChassisRemoteSpinInput(RADIUS_WHEEL,
+            HALF_WHEEL_BASE + HALF_TRACK_WIDTH, chassis_cmd_recv.camera_yaw_load);
         break;
     default:
         chassis_cmd_recv.wz = 0.0f;
         break;
     }
 
-    ChassisLimitVector(&chassis_cmd_recv.vx, &chassis_cmd_recv.vy, CHASSIS_INPUT_MAX);
+    if (chassis_cmd_recv.body_velocity_si)
+        ChassisLimitVector(&chassis_cmd_recv.vx, &chassis_cmd_recv.vy, CHASSIS_INPUT_MAX);
     chassis_debug.input_vx = chassis_cmd_recv.vx;
     chassis_debug.input_vy = chassis_cmd_recv.vy;
     ChassisSlewVector(&ramp_vx, &ramp_vy, chassis_cmd_recv.vx, chassis_cmd_recv.vy,
@@ -342,17 +357,18 @@ void ChassisTask()
 
     // 根据电机的反馈速度和IMU(如果有)计算真实速度
     EstimateSpeed();
-    chassis_debug.camera_spin_scale = camera_spin_governor.scale;
-    chassis_debug.camera_spin_load = camera_spin_governor.filtered_load;
-    chassis_debug.camera_spin_overload_s = camera_spin_governor.overload_s;
-    chassis_debug.camera_spin_reducing = camera_spin_governor.reducing;
+    chassis_debug.camera_spin_scale = chassis_cmd_recv.chassis_mode == CHASSIS_ROTATE &&
+        isfinite(chassis_cmd_recv.camera_yaw_load) && chassis_cmd_recv.camera_yaw_load >= 0.0f ? 1.0f : 0.0f;
+    chassis_debug.camera_spin_load = chassis_cmd_recv.camera_yaw_load;
+    chassis_debug.camera_spin_overload_s = 0.0f;
+    chassis_debug.camera_spin_reducing = 0u;
     if (chassis_cmd_recv.chassis_mode == CHASSIS_ROTATE &&
         (uint32_t)(now - spin_status_tick) >= 1000u)
     {
         spin_status_tick = now;
         LOGINFO("[spin-speed] scale_pct=%d load_pct=%d reducing=%d overload_ms=%d actual_cdps=%d power_ratio_pct=%d budget_w=%d",
-            (int)(camera_spin_governor.scale * 100.0f), (int)(camera_spin_governor.filtered_load * 100.0f),
-            (int)camera_spin_governor.reducing, (int)(camera_spin_governor.overload_s * 1000.0f),
+            (int)(chassis_debug.camera_spin_scale * 100.0f), (int)(chassis_debug.camera_spin_load * 100.0f),
+            0, 0,
             (int)(wz * RAD_2_DEGREE * 100.0f), (int)(power_control_debug.allocation_ratio * 100.0f),
             (int)power_budget_w);
     }

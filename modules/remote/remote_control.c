@@ -10,6 +10,7 @@
 
 static RC_ctrl_t rc_ctrl[2];
 static uint8_t rc_init_flag;
+static uint32_t rc_generation=1u;
 static USARTInstance* rc_usart_instance;
 static DaemonInstance* rc_daemon_instance;
 
@@ -79,6 +80,8 @@ static void VT03UpdateKeyState(uint16_t key_now)
 static uint8_t VT03DecodeFrame(const uint8_t* frame)
 {
     uint16_t channel_raw[4];
+    const uint8_t previous_mode=rc_ctrl[TEMP].rc.mode_switch;
+    const uint8_t previous_pause=rc_ctrl[TEMP].rc.pause;
     if (frame[0] != 0xA9U || frame[1] != 0x53U)
         return 0;
 
@@ -125,6 +128,8 @@ static uint8_t VT03DecodeFrame(const uint8_t* frame)
     else
         return 0;
     rc_ctrl[TEMP].rc.switch_left = RC_SW_UP;
+    if (previous_mode!=rc_ctrl[TEMP].rc.mode_switch || previous_pause!=rc_ctrl[TEMP].rc.pause)
+        if (++rc_generation==0u) rc_generation=1u;
 
     rc_ctrl[TEMP].mouse.x = (int16_t)VT03ReadBits(frame, 80U, 16U);
     rc_ctrl[TEMP].mouse.y = (int16_t)VT03ReadBits(frame, 96U, 16U);
@@ -148,6 +153,7 @@ static void RemoteControlRxCallback(void)
 static void RCLostCallback(void* id)
 {
     (void)id;
+    if (++rc_generation==0u) rc_generation=1u;
     memset(rc_ctrl, 0, sizeof(rc_ctrl));
     USARTServiceInit(rc_usart_instance);
     LOGWARNING("[rc] VT03 remote control lost");
@@ -155,6 +161,7 @@ static void RCLostCallback(void* id)
 
 RC_ctrl_t* RemoteControlInit(UART_HandleTypeDef* rc_usart_handle)
 {
+    if (++rc_generation==0u) rc_generation=1u;
     USART_Init_Config_s conf = {
         .module_callback = RemoteControlRxCallback,
         .usart_handle = rc_usart_handle,
@@ -175,4 +182,15 @@ RC_ctrl_t* RemoteControlInit(UART_HandleTypeDef* rc_usart_handle)
 uint8_t RemoteControlIsOnline(void)
 {
     return rc_init_flag ? DaemonIsOnline(rc_daemon_instance) : 0U;
+}
+
+void RemoteControlGetSnapshot(RemoteControlSnapshot *snapshot)
+{
+    const uint32_t irq=__get_PRIMASK();
+    __disable_irq();
+    *snapshot=(RemoteControlSnapshot){.generation=rc_generation,
+        .online=RemoteControlIsOnline(),.mode=rc_ctrl[TEMP].rc.mode_switch,
+        .pause=rc_ctrl[TEMP].rc.pause,.custom_left=rc_ctrl[TEMP].rc.custom_button_left,
+        .switch_right=rc_ctrl[TEMP].rc.switch_right};
+    __set_PRIMASK(irq);
 }
