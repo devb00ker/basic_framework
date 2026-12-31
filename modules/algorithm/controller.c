@@ -191,10 +191,21 @@ float PIDCalculate(PIDInstance *pid, float measure, float ref)
         // 输出限幅
         f_Output_Limit(pid);
     }
-    else // 进入死区, 则清空积分和输出
+    else // Deadband freezes integration; load-bearing axes may retain stored I.
     {
-        pid->Output = 0;
         pid->ITerm = 0;
+        if (pid->Improve & PID_HoldIntegralOutput)
+        {
+            pid->Pout = pid->Dout = 0;
+            if (pid->Improve & PID_Integral_Limit)
+                f_Integral_Limit(pid);
+            pid->Output = pid->Iout;
+            if (pid->Improve & PID_OutputFilter)
+                f_Output_Filter(pid);
+            f_Output_Limit(pid);
+        }
+        else
+            pid->Output = 0; // Preserve original behavior for all other loops.
     }
 
     // 保存当前数据,用于下次计算

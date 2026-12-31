@@ -37,6 +37,7 @@ typedef enum
     PID_ChangingIntegrationRate = 0b00100000,     // 0010 0000
     PID_DerivativeFilter = 0b01000000,            // 0100 0000
     PID_ErrorHandle = 0b10000000,                 // 1000 0000
+    PID_HoldIntegralOutput = 0x100,               // Opt-in load support at zero error.
 } PID_Improvement_e;
 
 /* PID 报错类型枚举*/

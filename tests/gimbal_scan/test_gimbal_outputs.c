@@ -27,6 +27,9 @@ DJIMotorInstance *DJIMotorInit(Motor_Init_Config_s *c)
     m->motor_settings=c->controller_setting_init_config;
     m->motor_controller.angle_PID.Kp=c->controller_param_init_config.angle_PID.Kp;
     m->motor_controller.angle_PID.MaxOut=c->controller_param_init_config.angle_PID.MaxOut;
+    m->motor_controller.speed_PID.Kp=c->controller_param_init_config.speed_PID.Kp;
+    m->motor_controller.speed_PID.IntegralLimit=c->controller_param_init_config.speed_PID.IntegralLimit;
+    m->motor_controller.speed_PID.MaxOut=c->controller_param_init_config.speed_PID.MaxOut;
     m->motor_controller.speed_feedforward_ptr=c->controller_param_init_config.speed_feedforward_ptr;
     m->daemon=&daemons[motor_count++];
     m->daemon->temp_count=1;
@@ -94,6 +97,117 @@ static void recover_in_s(void)
 int main(void)
 {
     GimbalInit();
+    /* Exercise real PitchTask immediately after reset: the loaded RC profile
+     * must apply while still HOMING; navigation keeps its original settings. */
+    tick=100;
+    pitch_motor->feed_cnt=1;pitch_motor->last_feedback_ms=tick;
+    pitch_motor->measure.ecd=2450;
+    pitch_motor->measure.total_angle=2450*GIMBAL_ENCODER_DEG_PER_COUNT;
+    assert(pitch_motor->motor_controller.speed_PID.Kp==GIMBAL_PITCH_SPEED_KP);
+    Gimbal_Ctrl_Cmd_s pitch_test={.gimbal_mode=GIMBAL_GYRO_MODE};
+    PitchTask(.005f,&pitch_test);
+    assert(pitch_state==PITCH_HOMING && !pitch_homed && pitch_motor->stop_flag==MOTOR_ENALBED);
+    assert(pitch_motor->motor_controller.speed_PID.Improve & PID_HoldIntegralOutput);
+    assert(pitch_motor->motor_controller.speed_PID.Kp==200 &&
+           pitch_motor->motor_controller.speed_PID.Ki==120 &&
+           pitch_motor->motor_controller.speed_PID.IntegralLimit==10000);
+    assert(pitch_motor->motor_controller.angle_PID.MaxOut==20 &&
+           pitch_motor->motor_controller.speed_PID.MaxOut==21000);
+    pitch_motor->motor_controller.speed_PID.Iout=-9000;
+    pitch_test.scan_auto_requested=1;PitchTask(.005f,&pitch_test);
+    assert(!(pitch_motor->motor_controller.speed_PID.Improve & PID_HoldIntegralOutput));
+    assert(pitch_motor->motor_controller.speed_PID.Kp==100 &&
+           pitch_motor->motor_controller.speed_PID.Ki==15 &&
+           pitch_motor->motor_controller.speed_PID.IntegralLimit==2000 &&
+           pitch_motor->motor_controller.speed_PID.Iout==-2000);
+    pitch_test.scan_auto_requested=0;
+    pitch_homed=1;pitch_state=PITCH_ACTIVE;pitch_manual_moving=1;pitch_input_idle_s=.03f;
+    pitch_motor->measure.ecd=1709;
+    pitch_motor->measure.total_angle=1709*GIMBAL_ENCODER_DEG_PER_COUNT;
+    pitch_motor->motor_controller.speed_PID.Iout=-22000;
+    PitchTask(.005f,&pitch_test);
+    assert(pitch_motor->motor_controller.speed_PID.Kp==300 &&
+           pitch_motor->motor_controller.speed_PID.Ki==180 &&
+           pitch_motor->motor_controller.speed_PID.IntegralLimit==21000 &&
+           pitch_motor->motor_controller.speed_PID.Iout==-21000 &&
+           pitch_motor->motor_controller.angle_PID.Kp==10);
+    assert(fabsf(pitch_target_deg-(2145-1740)*360.0f/8192)<.001f);
+    /* Reversal trims only I opposing the new joint direction. A held upward
+     * stick at the endpoint may still need positive braking I. */
+    pitch_motor->measure.ecd=PITCH_HORIZON_ECD;
+    pitch_motor->measure.total_angle=PITCH_HORIZON_ECD*GIMBAL_ENCODER_DEG_PER_COUNT;
+    pitch_manual_direction=-1;
+    pitch_motor->motor_controller.speed_PID.Iout=16000;
+    pitch_test.pitch+=.15f;PitchTask(.005f,&pitch_test);
+    assert(pitch_manual_direction==1 && pitch_motor->motor_controller.speed_PID.Iout==2000);
+    pitch_motor->motor_controller.speed_PID.Iout=9000;
+    pitch_test.pitch+=.15f;PitchTask(.005f,&pitch_test);
+    assert(pitch_motor->motor_controller.speed_PID.Iout==9000);
+    pitch_manual_direction=-1;
+    pitch_motor->motor_controller.speed_PID.Iout=-9000;
+    pitch_test.pitch+=.15f;PitchTask(.005f,&pitch_test);
+    assert(pitch_motor->motor_controller.speed_PID.Iout==-9000);
+    pitch_manual_direction=1;
+    pitch_test.pitch-=.15f;PitchTask(.005f,&pitch_test);
+    assert(pitch_manual_direction==-1 && pitch_motor->motor_controller.speed_PID.Iout==-2000);
+    pitch_test.scan_auto_requested=1;
+    pitch_test.pitch+=.15f;PitchTask(.005f,&pitch_test);
+    assert(pitch_manual_direction==0 && pitch_motor->motor_controller.speed_PID.Iout==-2000);
+    pitch_test.scan_auto_requested=0;
+    /* A soft endpoint already requested within 2 degrees is completed after
+     * release. Mid-travel release and navigation still capture current angle. */
+    const float pitch_lower=(2145-2455)*360.0f/8192;
+    pitch_motor->measure.ecd=2455;
+    pitch_target_deg=pitch_lower;
+    pitch_manual_moving=1;pitch_input_idle_s=.03f;
+    PitchTask(.005f,&pitch_test);
+    assert(pitch_target_deg==pitch_lower);
+    pitch_target_deg=pitch_lower+.1f;
+    pitch_manual_moving=1;pitch_input_idle_s=.03f;
+    PitchTask(.005f,&pitch_test);
+    assert(pitch_target_deg==pitch_lower);
+    pitch_manual_direction=-1;pitch_motor->motor_controller.speed_PID.Iout=16000;
+    pitch_test.pitch+=.01f;PitchTask(.005f,&pitch_test);
+    assert(pitch_manual_direction==-1 && pitch_motor->motor_controller.speed_PID.Iout==16000);
+    pitch_manual_moving=1;pitch_input_idle_s=.03f;
+    PitchTask(.005f,&pitch_test);
+    assert(pitch_target_deg==pitch_lower);
+    pitch_target_deg=pitch_lower+.6f;
+    pitch_manual_moving=1;pitch_input_idle_s=.03f;
+    PitchTask(.005f,&pitch_test);
+    assert(pitch_target_deg==pitch_position_deg);
+    pitch_motor->measure.ecd=1709;
+    pitch_target_deg=(2145-1709)*360.0f/8192;
+    pitch_manual_moving=1;pitch_input_idle_s=.03f;
+    PitchTask(.005f,&pitch_test);
+    assert(fabsf(pitch_target_deg-(2145-1740)*360.0f/8192)<.001f);
+    pitch_motor->measure.ecd=PITCH_HORIZON_ECD;
+    pitch_target_deg=pitch_lower;
+    pitch_manual_moving=1;pitch_input_idle_s=.03f;
+    PitchTask(.005f,&pitch_test);
+    assert(pitch_target_deg==0);
+    pitch_test.scan_auto_requested=1;
+    pitch_motor->measure.ecd=2460;
+    pitch_target_deg=pitch_lower;
+    pitch_manual_moving=1;pitch_input_idle_s=.03f;
+    PitchTask(.005f,&pitch_test);
+    assert(pitch_target_deg==pitch_position_deg && pitch_target_deg!=pitch_lower);
+    /* Independent navigation endpoints remain 1743/2480, while RC uses
+     * user-selected 1740/2455. Exercise command clamping, not just macros. */
+    pitch_target_deg=pitch_lower;pitch_manual_moving=0;
+    for (unsigned i=0;i<12;++i) { pitch_test.pitch-=.15f;PitchTask(.005f,&pitch_test); }
+    assert(fabsf(pitch_target_deg-(2145-2480)*360.0f/8192)<.001f);
+    pitch_motor->measure.ecd=1745;
+    pitch_target_deg=(2145-1743)*360.0f/8192;
+    pitch_test.pitch+=.15f;PitchTask(.005f,&pitch_test);
+    assert(fabsf(pitch_target_deg-(2145-1743)*360.0f/8192)<.001f);
+    pitch_test.scan_auto_requested=0;
+    pitch_test.pitch+=.15f;PitchTask(.005f,&pitch_test);
+    assert(fabsf(pitch_target_deg-(2145-1740)*360.0f/8192)<.001f);
+    pitch_test.gimbal_mode=GIMBAL_ZERO_FORCE;PitchTask(.005f,&pitch_test);
+    assert(pitch_motor->stop_flag==MOTOR_STOP && pitch_motor->motor_controller.speed_PID.Ki==0 &&
+           pitch_motor->motor_controller.speed_PID.Iout==0 && pitch_lift_feedforward==0);
+    assert(!(pitch_motor->motor_controller.speed_PID.Improve & PID_HoldIntegralOutput));
     assert(big_yaw->motor_controller.angle_PID.MaxOut==GIMBAL_BIG_YAW_HOME_MAX_SPEED_DPS);
     tick=100;
     yaw_state=YAW_ACTIVE; pitch_state=PITCH_ACTIVE;

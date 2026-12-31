@@ -32,6 +32,7 @@ static float pitch_lift_feedforward;
 static uint32_t pitch_home_start_tick;
 static uint8_t pitch_manual_moving;
 static float pitch_input_idle_s;
+static int8_t pitch_manual_direction;
 
 static int16_t GimbalWrappedEncoderDelta(uint16_t ecd, uint16_t reference)
 {
@@ -104,7 +105,9 @@ static void InitPitchAxis(void)
 static void StopPitchAxis(void)
 {
     DJIMotorStop(pitch_motor);
+    pitch_manual_direction = 0;
     PIDInstance *speed = &pitch_motor->motor_controller.speed_PID;
+    speed->Improve &= ~PID_HoldIntegralOutput;
     pitch_lift_feedforward = 0.0f;
     speed->Ki = 0.0f;
     speed->Iout = speed->ITerm = speed->Last_ITerm = 0.0f;
@@ -123,6 +126,7 @@ static void BeginPitchControl(void)
     DJIMotorSetRef(pitch_motor, pitch_horizon_total_deg - pitch_target_deg);
     pitch_state = pitch_homed ? PITCH_ACTIVE : PITCH_HOMING;
     pitch_manual_moving = 0u;
+    pitch_manual_direction = 0;
     pitch_input_idle_s = 0.0f;
     pitch_home_start_tick = HAL_GetTick();
     pitch_motor->motor_controller.speed_PID.Ki = GIMBAL_PITCH_SPEED_KI;
@@ -147,7 +151,7 @@ static void RunPitchHoming(void)
     }
 }
 
-static void RunPitchControl(float dt)
+static void RunPitchControl(float dt, uint8_t remote_load_profile)
 {
     if (gimbal_cmd_recv.navigation_hold_zero)
     {
@@ -162,9 +166,11 @@ static void RunPitchControl(float dt)
     const float delta = gimbal_cmd_recv.pitch - last_pitch_command_deg;
     const float step = ClampFloat(delta, -GIMBAL_MANUAL_PITCH_RATE_DPS * dt,
                                   GIMBAL_MANUAL_PITCH_RATE_DPS * dt);
-    const float lower = (float)WrappedEncoderDelta(PITCH_HORIZON_ECD, PITCH_DOWN_SOFT_ECD) *
+    const float lower = (float)WrappedEncoderDelta(PITCH_HORIZON_ECD,
+        remote_load_profile ? PITCH_REMOTE_DOWN_SOFT_ECD : PITCH_DOWN_SOFT_ECD) *
                         GIMBAL_ENCODER_DEG_PER_COUNT;
-    const float upper = (float)WrappedEncoderDelta(PITCH_HORIZON_ECD, PITCH_UP_SOFT_ECD) *
+    const float upper = (float)WrappedEncoderDelta(PITCH_HORIZON_ECD,
+        remote_load_profile ? PITCH_REMOTE_UP_SOFT_ECD : PITCH_UP_SOFT_ECD) *
                         GIMBAL_ENCODER_DEG_PER_COUNT;
     last_pitch_command_deg = gimbal_cmd_recv.pitch;
     if (scan_state.scan_mode == GIMBAL_SCAN_TRACK && scan_state.aim_valid)
@@ -180,6 +186,23 @@ static void RunPitchControl(float dt)
     }
     if (fabsf(step) > 0.0001f)
     {
+        if (remote_load_profile && fabsf(step) >= GIMBAL_REMOTE_PITCH_REVERSAL_MIN_STEP_DEG)
+        {
+            const int8_t direction = step > 0.0f ? 1 : -1;
+            PIDInstance *speed = &pitch_motor->motor_controller.speed_PID;
+            /* Joint-up is encoder-negative. Trim only the stored I opposing
+             * an actual stick reversal; retain supporting I and same-direction
+             * endpoint braking. Keep the output filter continuous. */
+            if (direction != pitch_manual_direction &&
+                speed->Iout * (float)direction > 0.0f)
+            {
+                speed->Iout = ClampFloat(speed->Iout,
+                    -GIMBAL_REMOTE_PITCH_REVERSAL_INTEGRAL_LIMIT,
+                     GIMBAL_REMOTE_PITCH_REVERSAL_INTEGRAL_LIMIT);
+                speed->ITerm = speed->Last_ITerm = 0.0f;
+            }
+            pitch_manual_direction = direction;
+        }
         pitch_manual_moving = 1u;
         pitch_input_idle_s = 0.0f;
         // Bound following error so a held stick cannot build a long catch-up.
@@ -194,7 +217,19 @@ static void RunPitchControl(float dt)
         {
             // Zero position error requests zero speed; keep the load-support I
             // term so braking does not remove the torque supporting the muzzle.
-            pitch_target_deg = pitch_position_deg;
+            const uint8_t near_lower = fabsf(pitch_target_deg - lower) <=
+                GIMBAL_REMOTE_PITCH_ENDPOINT_TARGET_TOLERANCE_DEG;
+            const uint8_t near_upper = fabsf(pitch_target_deg - upper) <=
+                GIMBAL_REMOTE_PITCH_ENDPOINT_TARGET_TOLERANCE_DEG;
+            const float endpoint = near_lower ? lower : upper;
+            const uint8_t finish_endpoint = remote_load_profile && (near_lower || near_upper) &&
+                fabsf(endpoint - pitch_position_deg) <=
+                    GIMBAL_REMOTE_PITCH_ENDPOINT_FINISH_WINDOW_DEG;
+            if (finish_endpoint)
+                pitch_target_deg = endpoint;
+            else
+                pitch_target_deg = remote_load_profile ? ClampFloat(pitch_position_deg, lower, upper) :
+                                                        pitch_position_deg;
             pitch_manual_moving = 0u;
             LOGINFO("[pitch-test] stick released; hold current ecd=%u speed_cdps=%d",
                     (unsigned)pitch_motor->measure.ecd, (int)(pitch_motor->measure.speed_aps * 100.0f));
@@ -222,6 +257,26 @@ static void PitchTask(float dt, const Gimbal_Ctrl_Cmd_s *cmd)
 {
     const uint32_t now = HAL_GetTick();
     gimbal_cmd_recv = *cmd;
+    /* Select before BeginPitchControl so the heavier RC load is supported
+     * during reset/startup homing too, not only after homing has succeeded. */
+    const uint8_t remote_load_profile = !gimbal_cmd_recv.scan_auto_requested &&
+        (gimbal_cmd_recv.gimbal_mode == GIMBAL_GYRO_MODE ||
+         gimbal_cmd_recv.gimbal_mode == GIMBAL_AIM_MODE);
+    if (!remote_load_profile) pitch_manual_direction = 0;
+    PIDInstance *pitch_speed = &pitch_motor->motor_controller.speed_PID;
+    if (remote_load_profile) pitch_speed->Improve |= PID_HoldIntegralOutput;
+    else pitch_speed->Improve &= ~PID_HoldIntegralOutput;
+    pitch_speed->Kp = remote_load_profile ?
+        (pitch_homed ? GIMBAL_REMOTE_PITCH_SPEED_KP : GIMBAL_REMOTE_PITCH_HOME_SPEED_KP) :
+        GIMBAL_PITCH_SPEED_KP;
+    pitch_speed->IntegralLimit = remote_load_profile ?
+        (pitch_homed ? GIMBAL_REMOTE_PITCH_SPEED_INTEGRAL_LIMIT : GIMBAL_REMOTE_PITCH_HOME_INTEGRAL_LIMIT) :
+        GIMBAL_PITCH_SPEED_INTEGRAL_LIMIT;
+    pitch_motor->motor_controller.angle_PID.Kp = remote_load_profile && pitch_homed ?
+        GIMBAL_REMOTE_PITCH_ANGLE_KP : GIMBAL_PITCH_ANGLE_KP;
+    /* Returning to the original profile must not carry a larger stored I. */
+    pitch_speed->Iout = ClampFloat(pitch_speed->Iout, -pitch_speed->IntegralLimit,
+                                   pitch_speed->IntegralLimit);
     pitch_position_deg = (float)WrappedEncoderDelta(PITCH_HORIZON_ECD, pitch_motor->measure.ecd) *
                          GIMBAL_ENCODER_DEG_PER_COUNT;
     if ((uint32_t)(now - last_status_tick) >= 1000u)
@@ -265,9 +320,12 @@ static void PitchTask(float dt, const Gimbal_Ctrl_Cmd_s *cmd)
         }
     }
     else
-        RunPitchControl(dt);
+        RunPitchControl(dt, remote_load_profile);
     if (pitch_motor->stop_flag == MOTOR_ENALBED)
     {
+        pitch_speed->Ki = remote_load_profile ?
+            (pitch_homed ? GIMBAL_REMOTE_PITCH_SPEED_KI : GIMBAL_REMOTE_PITCH_HOME_SPEED_KI) :
+            GIMBAL_PITCH_SPEED_KI;
         // Reduce the upward bias when the target is below the muzzle. Blend
         // near the target so lowering is possible without a sudden force step.
         const float lower_blend = ClampFloat((pitch_position_deg - pitch_target_deg) /

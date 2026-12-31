@@ -17,6 +17,8 @@
 
 #define PITCH_UP_SOFT_ECD 1743u
 #define PITCH_DOWN_SOFT_ECD 2480u // 46 counts (2.02 deg) inside the measured hard stop 2526.
+#define PITCH_REMOTE_UP_SOFT_ECD 1740u // Measured reachable RC upper position: +17.798 deg.
+#define PITCH_REMOTE_DOWN_SOFT_ECD 2455u // User-selected inner RC lower position: -13.623 deg.
 #define PITCH_UP_HARD_ECD 1532u // Latest hard-stop samples 1531–1532: inner endpoint.
 #define PITCH_DOWN_HARD_ECD 2526u // Latest hard-stop samples 2526–2527: inner endpoint.
 #define PITCH_HARD_LIMIT_TOLERANCE_COUNTS 20
@@ -76,6 +78,19 @@
 #define GIMBAL_PITCH_SPEED_KP 100.0f
 #define GIMBAL_PITCH_SPEED_KI 15.0f
 #define GIMBAL_PITCH_SPEED_INTEGRAL_LIMIT 2000.0f
+/* 2026-12-31 measured loaded-Pitch startup profile, RC only. Keep original
+ * navigation gains and all output/speed/mechanical limits below unchanged. */
+#define GIMBAL_REMOTE_PITCH_SPEED_KP 300.0f
+#define GIMBAL_REMOTE_PITCH_SPEED_KI 180.0f
+#define GIMBAL_REMOTE_PITCH_SPEED_INTEGRAL_LIMIT 21000.0f
+#define GIMBAL_REMOTE_PITCH_REVERSAL_INTEGRAL_LIMIT 2000.0f
+#define GIMBAL_REMOTE_PITCH_REVERSAL_MIN_STEP_DEG 0.05f
+#define GIMBAL_REMOTE_PITCH_ENDPOINT_FINISH_WINDOW_DEG 2.0f
+#define GIMBAL_REMOTE_PITCH_ENDPOINT_TARGET_TOLERANCE_DEG 0.5f
+#define GIMBAL_REMOTE_PITCH_HOME_SPEED_KP 200.0f
+#define GIMBAL_REMOTE_PITCH_HOME_SPEED_KI 120.0f
+#define GIMBAL_REMOTE_PITCH_HOME_INTEGRAL_LIMIT 10000.0f
+#define GIMBAL_REMOTE_PITCH_ANGLE_KP 10.0f
 #define GIMBAL_PITCH_OUTPUT_FILTER_RC_S 0.015f
 #define GIMBAL_PITCH_LIFT_FEEDFORWARD -4000.0f // Native encoder/GM6020 voltage-command sign.
 #define GIMBAL_PITCH_LOWER_FEEDFORWARD -1000.0f

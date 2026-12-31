@@ -37,6 +37,30 @@ static float run_model(int use_integral, int sign)
 
 int main(void)
 {
+    /* Actual shared PID: only an explicit RC Pitch flag may retain load torque
+     * at zero error. Navigation/other axes keep their original zero output. */
+    for (int sign=-1;sign<=1;sign+=2) {
+        PIDInstance hold=make_pid();
+        hold.Iout=sign*5000.0f;
+        assert(PIDCalculate(&hold,0,0)==0 && hold.Iout==sign*5000.0f);
+        hold.Improve|=PID_HoldIntegralOutput;
+        assert(PIDCalculate(&hold,0,0)==sign*5000.0f && hold.ITerm==0);
+        hold.Improve|=PID_OutputFilter;hold.Output_LPF_RC=.015f;
+        hold.Last_Output=sign*2000.0f;
+        float filtered=PIDCalculate(&hold,0,0);
+        assert(filtered*sign>2000 && filtered*sign<5000);
+        for (unsigned i=0;i<1000;++i) PIDCalculate(&hold,0,0);
+        assert(fabsf(hold.Output-sign*5000)<.01f);
+        hold.Iout=sign*30000.0f;
+        PIDCalculate(&hold,0,0);
+        assert(fabsf(hold.Iout)<=hold.IntegralLimit && fabsf(hold.Output)<=hold.MaxOut);
+        hold.Improve&=~PID_OutputFilter;hold.MaxOut=1000;
+        assert(fabsf(PIDCalculate(&hold,0,0))<=1000);
+        hold.Iout=hold.ITerm=hold.Last_Output=0;hold.Ki=0;
+        assert(PIDCalculate(&hold,0,0)==0);
+        hold.Improve&=~PID_HoldIntegralOutput;hold.Iout=sign*5000.0f;
+        assert(PIDCalculate(&hold,0,0)==0);
+    }
     PIDInstance pid = make_pid();
     for (int sign=-1; sign<=1; sign+=2) {
         BigYawSetSpinIntegral(&pid, 1);
