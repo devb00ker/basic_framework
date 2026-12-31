@@ -45,6 +45,7 @@
 #define CAMERA_SMALL_YAW_LIMIT_BLEND_DEG 3.0f
 /* RC spin response only; navigation uses the original values above. */
 #define CAMERA_REMOTE_YAW_FEEDFORWARD_FILTER_S 0.012f
+#define CAMERA_REMOTE_RATE_REJECT_STOP_S 0.020f // RC persistent invalid derivative stop, not IMU timeout extension.
 #define CAMERA_REMOTE_BIG_YAW_RECENTER_KP 3.0f
 #define CAMERA_REMOTE_BIG_YAW_RECENTER_MAX_DPS 80.0f
 #define CAMERA_REMOTE_SMALL_YAW_RESIDUAL_MAX_DPS 120.0f

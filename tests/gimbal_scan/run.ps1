@@ -15,6 +15,7 @@ try {
         @{Name='usb_scan'; Args=@('-Itests/gimbal_scan/stubs','-Iapplication/gimbal','-Iapplication/chassis','-Iapplication/navigation','tests/gimbal_scan/test_usb_scan.c','application/navigation/navigation_adapter.c','application/navigation/navigation_recovery.c','application/gimbal/gimbal_scan.c')},
         @{Name='gimbal_outputs'; Args=@('-Itests/gimbal_scan/stubs','-Itests/spin_follow/stubs','-Iapplication','-Iapplication/gimbal','-Iapplication/chassis','-Imodules/algorithm','-Imodules/motor','-Imodules/motor/DJImotor','-Imodules/daemon','-Imodules/message_center','-Imodules/master_machine','tests/gimbal_scan/test_gimbal_outputs.c','application/gimbal/gimbal_scan.c')},
         @{Name='spin_follow'; Args=@('-Iapplication/chassis','-Iapplication/gimbal','tests/spin_follow/test_spin_follow.c')},
+        @{Name='remote_yaw_continuity'; Args=@('-Iapplication/gimbal','tests/spin_follow/test_remote_yaw_continuity.c')},
         @{Name='big_yaw_speed'; Args=@('-Itests/spin_follow/stubs','-Imodules/algorithm','-Iapplication/gimbal','tests/spin_follow/test_big_yaw_speed.c','modules/algorithm/controller.c')},
         @{Name='chassis_omni'; Args=@('-DCBOARD_USB_NAVIGATION','-Iapplication/chassis','tests/chassis_omni/test_chassis_omni.c')}
     )

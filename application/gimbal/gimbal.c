@@ -2,6 +2,7 @@
 #include "bsp_log.h"
 #include "big_yaw_speed_control.h"
 #include "camera_yaw_hold.h"
+#include "remote_yaw_continuity.h"
 #include "daemon.h"
 #include "dji_motor.h"
 #include "gimbal_tuning.h"
@@ -356,6 +357,7 @@ static uint32_t yaw_tick, yaw_log_tick;
 static uint8_t yaw_manual_moving;
 static float yaw_input_idle_s, yaw_brake_remaining_s;
 static CameraYawHold camera_yaw_hold;
+static RemoteYawContinuity remote_yaw_continuity;
 static float big_spin_speed_ff;
 static float small_spin_speed_ff;
 static volatile GimbalNavigationDiagnostics nav_diag;
@@ -443,6 +445,7 @@ static void ClearYawPID(DJIMotorInstance *motor)
 
 static void StopYaw(void)
 {
+    RemoteYawContinuityReset(&remote_yaw_continuity, 0u);
     DJIMotorStop(big_yaw);
     DJIMotorStop(small_yaw);
     BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, 0u);
@@ -505,6 +508,7 @@ void GimbalInit(void)
 
 static void BeginYaw(void)
 {
+    RemoteYawContinuityReset(&remote_yaw_continuity, 0u);
     remote_ground_feedback = (CameraYawGroundFeedback){0};
     big_yaw->motor_controller.angle_PID.Kp = GIMBAL_BIG_YAW_ANGLE_KP;
     small_yaw->motor_controller.angle_PID.Kp = GIMBAL_SMALL_YAW_ANGLE_KP;
@@ -552,9 +556,22 @@ static void CoordinateYaw(float dt, float elapsed_s, uint8_t scan_input)
     float camera_heading = 0.0f;
     const uint8_t stabilize = (scan_input || yaw_cmd.stabilize_camera_yaw) &&
                               INS_ReadYaw(&camera_heading, CAMERA_YAW_IMU_TIMEOUT_MS);
-    const float compensation = CameraYawHoldStepWithFilter(&camera_yaw_hold, stabilize, camera_heading,
-                                                  actual_total, input_step, elapsed_s, big_speed_limit, base_filter_s);
+    const float compensation = remote_tracking ?
+        RemoteYawHoldStep(&camera_yaw_hold, &remote_yaw_continuity, stabilize, camera_heading,
+                          actual_total, input_step, elapsed_s, big_speed_limit) :
+        CameraYawHoldStepWithFilter(&camera_yaw_hold, stabilize, camera_heading,
+                                   actual_total, input_step, elapsed_s, big_speed_limit, base_filter_s);
+    if (remote_tracking && remote_yaw_continuity.diagnostic.fault_latched) {
+        StopYaw();
+        return;
+    }
     BigYawSetSpinIntegral(&big_yaw->motor_controller.speed_PID, camera_yaw_hold.tracking);
+    if (remote_tracking && remote_yaw_continuity.diagnostic.sample_rejected) {
+        /* Freeze a single rejected derivative without deleting load torque. */
+        PIDInstance *speed = &big_yaw->motor_controller.speed_PID;
+        speed->Ki = 0;
+        speed->ITerm = speed->Last_ITerm = 0;
+    }
     if (camera_yaw_hold.tracking)
     {
         const float desired_rate = input_step / elapsed_s;
@@ -730,6 +747,9 @@ void GimbalTask(void)
     const float dt = YawClamp(elapsed_s, 0.001f, 0.02f);
     yaw_tick = now;
     SubGetMessage(yaw_sub, &yaw_cmd);
+    if (!RemoteYawTrackingRequested() ||
+        (yaw_cmd.gimbal_mode != GIMBAL_GYRO_MODE && yaw_cmd.gimbal_mode != GIMBAL_AIM_MODE))
+        RemoteYawContinuityReset(&remote_yaw_continuity, 1u);
     const int32_t delta = SmallDelta();
     small_position = delta * GIMBAL_ENCODER_DEG_PER_COUNT;
     const uint8_t online = YawOnline(big_yaw) && YawOnline(small_yaw);
@@ -742,6 +762,8 @@ void GimbalTask(void)
         if (yaw_state != YAW_FAULT) yaw_state = YAW_WAIT;
     }
     else if (yaw_state == YAW_FAULT)
+        StopYaw();
+    else if (RemoteYawTrackingRequested() && remote_yaw_continuity.diagnostic.fault_latched)
         StopYaw();
     else if (delta < -SMALL_YAW_HARD_CW_DELTA_COUNTS - SMALL_YAW_HARD_LIMIT_TOLERANCE_COUNTS ||
              delta > SMALL_YAW_HARD_CCW_DELTA_COUNTS + SMALL_YAW_HARD_LIMIT_TOLERANCE_COUNTS)
@@ -802,7 +824,8 @@ void GimbalTask(void)
             }
             CoordinateYaw(dt, elapsed_s, 0u);
         }
-        if ((yaw_cmd.scan_auto_requested || scan_owned_yaw) && scan_state.scan_mode == GIMBAL_SCAN_FAULT)
+        if ((RemoteYawTrackingRequested() && remote_yaw_continuity.diagnostic.fault_latched) ||
+            ((yaw_cmd.scan_auto_requested || scan_owned_yaw) && scan_state.scan_mode == GIMBAL_SCAN_FAULT))
             StopYaw();
         else
         {

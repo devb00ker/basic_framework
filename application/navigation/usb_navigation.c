@@ -848,7 +848,7 @@ void USBNavigation_Init(void)
     feedback_seq = 0u;
     gimbal_feedback_seq = 0u;
     ack_seq = 0u;
-    g_usb_navigation.diagnostic_revision = 32u;
+    g_usb_navigation.diagnostic_revision = 33u;
     recovery=(NavigationRecoveryState){.nav_switch=2u};
     nav_seen=0u;
     recovery_seq=0u;

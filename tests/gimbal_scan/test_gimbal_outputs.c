@@ -283,6 +283,37 @@ int main(void)
      * hold plus +/-manual pointing. No navigation-rate command is involved. */
     command.scan_auto_requested=0;command.stabilize_camera_yaw=1;
     command.scan_manual_rate_dps=0; /* Real RobotCMD clears scan-only input in remote mode. */
+    for (unsigned i=0;i<10;++i) advance(0);
+    const float remote_anchor=camera_yaw_hold.heading_target_deg;
+    const uint32_t remote_acquisitions=remote_yaw_continuity.diagnostic.reference_acquisitions;
+    const float before_spike=big_yaw->measure.total_angle;
+    big_yaw->motor_controller.speed_PID.Iout=-2000;
+    big_yaw->measure.total_angle-=24;fresh();
+    assert(camera_yaw_hold.tracking && camera_yaw_hold.heading_target_deg==remote_anchor);
+    assert(remote_yaw_continuity.diagnostic.sample_rejected &&
+           big_yaw->motor_controller.speed_PID.Ki==0 &&
+           big_yaw->motor_controller.speed_PID.Iout==-2000 && big_yaw->stop_flag==MOTOR_ENALBED);
+    big_yaw->measure.total_angle=before_spike;fresh();
+    for (unsigned i=0;i<8;++i) advance(0);
+    assert(camera_yaw_hold.heading_target_deg==remote_anchor &&
+           remote_yaw_continuity.diagnostic.reference_acquisitions==remote_acquisitions);
+    imu_valid=0;fresh();
+    assert(remote_yaw_continuity.diagnostic.fault_latched &&
+           remote_yaw_continuity.diagnostic.last_reason==REMOTE_YAW_IMU_INVALID);
+    assert(big_yaw->stop_flag==MOTOR_STOP && small_yaw->stop_flag==MOTOR_STOP &&
+           big_yaw->motor_controller.speed_PID.Iout==0);
+    imu_valid=1;fresh();
+    assert(big_yaw->stop_flag==MOTOR_STOP && remote_yaw_continuity.diagnostic.fault_latched);
+    command.stabilize_camera_yaw=0;fresh();
+    assert(!remote_yaw_continuity.diagnostic.fault_latched);
+    command.stabilize_camera_yaw=1;fresh();
+    assert(big_yaw->stop_flag==MOTOR_ENALBED && camera_yaw_hold.tracking);
+    tick+=25;fresh();
+    assert(remote_yaw_continuity.diagnostic.fault_latched &&
+           remote_yaw_continuity.diagnostic.last_reason==REMOTE_YAW_BAD_DT &&
+           big_yaw->stop_flag==MOTOR_STOP && small_yaw->stop_flag==MOTOR_STOP);
+    command.stabilize_camera_yaw=0;fresh();
+    command.stabilize_camera_yaw=1;fresh();
     for (int sign=-1;sign<=1;sign+=2) {
         for (unsigned i=0;i<800;++i) advance(0);
         for (unsigned i=0;i<1100;++i)
